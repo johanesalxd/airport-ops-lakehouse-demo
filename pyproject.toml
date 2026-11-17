@@ -38,6 +38,12 @@ pythonpath = ["."]
 target-version = "py310"
 line-length = 100
 
+[tool.ruff.lint.per-file-ignores]
+"composer/dags/airport_ops_lib/baggage_stream_publisher.py" = ["I001"]
+"scripts/generate_demo_data.py" = ["B023", "EXE001", "FURB122", "I001", "RUF100"]
+"scripts/setup_analytics_hub.py" = ["I001"]
+"scripts/subscribe_analytics_hub.py" = ["I001"]
+
 # Run the CLI and scripts with uv so the Python version + deps are pinned and reproducible:
 #   uv sync
 #   uv run python scripts/sandbox_cli.py --help
