@@ -92,7 +92,16 @@ def test_grant_list_and_revoke_tester_lifecycle() -> None:
             ds: {"access": [{"role": "OWNER", "specialGroup": "projectOwners"}]}
             for ds in cfg.all_datasets
         },
-        "conn_policy": {"version": 3, "etag": "etag-c", "bindings": []},
+        "conn_policy": {
+            "version": 1,
+            "etag": "etag-c",
+            "bindings": [
+                {
+                    "role": "roles/bigquery.connectionUser",
+                    "members": ["user:existing-conn@example.com"],
+                }
+            ],
+        },
         "sa_policy": {"version": 3, "etag": "etag-s", "bindings": []},
         "rls_sales": ["user:existing@example.com"],
         "rls_admin": [],
@@ -130,9 +139,14 @@ def test_grant_list_and_revoke_tester_lifecycle() -> None:
                             state["demo_scratch_expiration"] = body["defaultTableExpirationMs"]
                     state["datasets"][ds_name] = body
                     return _FakeResponse(200, state["datasets"][ds_name])
+            if "connections/gemini_conn" in url:
+                raise AssertionError(f"Tester IAM must never touch gemini_conn: {method} {url}")
             if "connections/spark-etl-conn:getIamPolicy" in url:
+                assert body == {}
                 return _FakeResponse(200, state["conn_policy"])
             if "connections/spark-etl-conn:setIamPolicy" in url:
+                for b in body["policy"].get("bindings") or []:
+                    assert "condition" not in b
                 state["conn_policy"] = body["policy"]
                 return _FakeResponse(200, state["conn_policy"])
             if "serviceAccounts/sa-spark-sandbox-runner" in url and ":getIamPolicy" in url:
@@ -172,20 +186,24 @@ def test_grant_list_and_revoke_tester_lifecycle() -> None:
     assert grant_res["expires_at"] == "2026-05-08T12:00:00Z"
     assert grant_res["datasets"]["bu_consumer_ops"] == "skipped_not_found"
 
-    # Security assertions: NO roles/viewer, NO project-wide dataEditor, NO filteredDataViewer on project
+    # Security assertions: NO roles/viewer, NO project-wide connectionUser/dataEditor/filteredDataViewer
     proj_roles = {b["role"] for b in state["project_policy"]["bindings"]}
     assert "roles/viewer" not in proj_roles
     assert "roles/bigquery.dataEditor" not in proj_roles
     assert "roles/bigquery.filteredDataViewer" not in proj_roles
-    assert "roles/bigquery.connectionUser" in proj_roles
+    assert "roles/bigquery.connectionUser" not in proj_roles
     assert "projects/sandbox-test-proj/roles/airportSandboxJobLister" in proj_roles
-    conn_bindings = [
-        b
-        for b in state["project_policy"]["bindings"]
-        if b.get("role") == "roles/bigquery.connectionUser" and "user:tester@example.com" in (b.get("members") or [])
+
+    # Connection IAM scoped unconditionally to spark-etl-conn ONLY (never gemini_conn)
+    assert grant_res["connection_iam"]["scope"] == "connection_only"
+    assert grant_res["connection_iam"]["conditional"] is False
+    conn_bindings = state["conn_policy"]["bindings"]
+    assert conn_bindings == [
+        {
+            "role": "roles/bigquery.connectionUser",
+            "members": ["user:existing-conn@example.com", "user:tester@example.com"],
+        }
     ]
-    assert len(conn_bindings) == 1
-    assert "request.time < timestamp('2026-05-08T12:00:00Z')" in conn_bindings[0]["condition"]["expression"]
 
     # Only demo_scratch gets dataEditor; control gets metadataViewer
     scratch_roles = [e["role"] for e in state["datasets"]["demo_scratch"]["access"]]
@@ -215,8 +233,8 @@ def test_grant_list_and_revoke_tester_lifecycle() -> None:
     assert len(active) == 1
     assert active[0]["member"] == "user:tester@example.com"
     assert active[0]["expired"] is False
-    assert len(active[0]["roles"]) == 8
-    assert "roles/bigquery.connectionUser" in active[0]["roles"]
+    assert len(active[0]["roles"]) == 7
+    assert "roles/bigquery.connectionUser" not in active[0]["roles"]
 
     expired = list_testers(
         cfg,
@@ -230,6 +248,13 @@ def test_grant_list_and_revoke_tester_lifecycle() -> None:
     bq.sqls.clear()
     revoke_res = revoke_tester(cfg, "tester@example.com", http_session=_StatefulHTTP(), bq_client=bq)
     assert revoke_res["project_iam_updated"] is True
+    assert revoke_res["connection_iam_updated"] is True
+    assert state["conn_policy"]["bindings"] == [
+        {
+            "role": "roles/bigquery.connectionUser",
+            "members": ["user:existing-conn@example.com"],
+        }
+    ]
     # Owner binding remains intact!
     assert any(
         b["role"] == "roles/owner" and b["members"] == ["user:owner@example.com"]

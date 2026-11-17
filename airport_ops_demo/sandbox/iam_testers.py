@@ -38,7 +38,6 @@ _EXPIRY_EXPR_RE = re.compile(r"timestamp\('([^']+)'\)")
 _PROJECT_TESTER_ROLES: tuple[str, ...] = (
     "roles/bigquery.jobUser",
     "roles/bigquery.studioUser",
-    "roles/bigquery.connectionUser",
     "roles/dataplex.catalogViewer",
     "roles/dataplex.dataScanDataViewer",
     "roles/datalineage.viewer",
@@ -191,11 +190,37 @@ def _upsert_conditional_binding(
     return updated
 
 
+def _upsert_unconditional_binding(
+    policy: dict[str, Any],
+    role: str,
+    member: str,
+) -> tuple[dict[str, Any], bool]:
+    bindings: list[dict[str, Any]] = [dict(b) for b in (policy.get("bindings") or [])]
+    matched = next(
+        (b for b in bindings if b.get("role") == role and b.get("condition") is None),
+        None,
+    )
+    if matched is not None:
+        members = list(matched.get("members") or [])
+        if member in members:
+            return policy, False
+        members.append(member)
+        matched["members"] = sorted(members)
+    else:
+        bindings.append({"role": role, "members": [member]})
+    updated = dict(policy)
+    updated["version"] = int(policy.get("version") or 1)
+    updated["bindings"] = bindings
+    return updated, True
+
+
 def _remove_tester_member_from_policy(
     policy: dict[str, Any],
     member: str,
     *,
     roles_filter: set[str] | None = None,
+    include_unconditional: bool = False,
+    policy_version: int = 3,
 ) -> tuple[dict[str, Any], bool]:
     changed = False
     new_bindings: list[dict[str, Any]] = []
@@ -203,7 +228,8 @@ def _remove_tester_member_from_policy(
         role = b.get("role")
         cond = b.get("condition")
         members = list(b.get("members") or [])
-        should_check = _is_tester_condition(cond) and (roles_filter is None or role in roles_filter)
+        matches_scope = _is_tester_condition(cond) or (include_unconditional and cond is None)
+        should_check = matches_scope and (roles_filter is None or role in roles_filter)
         if should_check and member in members:
             members = [m for m in members if m != member]
             changed = True
@@ -212,7 +238,7 @@ def _remove_tester_member_from_policy(
             b = {**b, "members": members}
         new_bindings.append(b)
     updated = dict(policy)
-    updated["version"] = 3
+    updated["version"] = policy_version
     updated["bindings"] = new_bindings
     return updated, changed
 
@@ -641,15 +667,35 @@ def grant_tester(
     )
 
     # BigQuery Connection resources reject IAM Conditions (HTTP 400 "Can't set
-    # conditional policy on this resource"), so roles/bigquery.connectionUser is
-    # granted via the project-level v3 conditional policy above to preserve TTL enforcement.
+    # conditional policy on this resource"), so scope roles/bigquery.connectionUser
+    # unconditionally onto spark-etl-conn ONLY (never project-wide, so unrelated
+    # connections such as gemini_conn remain inaccessible; inert once jobUser TTL
+    # expires, and stripped cleanly by revoke_tester).
     conn_res = f"projects/{cfg.project_id}/locations/{cfg.region}/connections/{cfg.spark_connection}"
+    _, conn_pol = _request_json(
+        session,
+        "POST",
+        f"{_BQ_CONN_BASE}/{conn_res}:getIamPolicy",
+        json={},
+        expected_statuses=(200,),
+    )
+    updated_conn, conn_changed = _upsert_unconditional_binding(
+        conn_pol, "roles/bigquery.connectionUser", norm_member
+    )
+    if conn_changed:
+        _request_json(
+            session,
+            "POST",
+            f"{_BQ_CONN_BASE}/{conn_res}:setIamPolicy",
+            json={"policy": updated_conn},
+            expected_statuses=(200,),
+        )
     conn_result = {
-        "resource": f"projects/{cfg.project_id}",
+        "resource": cfg.spark_connection,
         "connection": conn_res,
         "roles": ["roles/bigquery.connectionUser"],
-        "conditional": True,
-        "scope": "project_conditional_ttl",
+        "conditional": False,
+        "scope": "connection_only",
     }
 
     sa_encoded = urllib.parse.quote(cfg.spark_runner_sa_email, safe="")
@@ -764,12 +810,18 @@ def revoke_tester(
         session,
         "POST",
         f"{_BQ_CONN_BASE}/{conn_res}:getIamPolicy",
-        json={"options": {"requestedPolicyVersion": 3}},
+        json={},
         expected_statuses=(200, 404),
     )
     conn_changed = False
     if conn_status == 200:
-        updated_conn, conn_changed = _remove_tester_member_from_policy(conn_pol, norm_member)
+        updated_conn, conn_changed = _remove_tester_member_from_policy(
+            conn_pol,
+            norm_member,
+            roles_filter={"roles/bigquery.connectionUser"},
+            include_unconditional=True,
+            policy_version=int(conn_pol.get("version") or 1),
+        )
         if conn_changed:
             _request_json(
                 session,

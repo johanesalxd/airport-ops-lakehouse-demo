@@ -433,9 +433,16 @@ def test_storage_compression_falls_back_to_dataset_rest_on_forbidden(
         "_run_sql_demo",
         lambda *_a, **_kw: (_ for _ in ()).throw(Forbidden("region-us-central1 TABLE_STORAGE denied")),
     )
-    monkeypatch.setattr(sandbox_cli, "create_authorized_session", lambda _pid: _FakeStorageHTTP())
+    session_calls: list[Any] = []
+
+    def _fake_session_factory(*args: Any, **kwargs: Any) -> _FakeStorageHTTP:
+        session_calls.append((args, kwargs))
+        return _FakeStorageHTTP()
+
+    monkeypatch.setattr(sandbox_cli, "create_authorized_session", _fake_session_factory)
 
     result = sandbox_cli._run_demo_target("storage-compression", cfg)
+    assert session_calls == [((), {})]
     assert result["ok"] is True
     assert result["source"] == "dataset_tables_rest_fallback"
     assert result["row_count"] == 1

@@ -185,7 +185,9 @@ def _collect_dataset_storage_compression(
     http_session: Any | None = None,
 ) -> dict[str, Any]:
     """Collect dataset-scoped logical vs physical storage metrics via BigQuery REST API."""
-    session = http_session or create_authorized_session(cfg.project_id)
+    # Omit quota_project_id (x-goog-user-project) so least-privilege testers without
+    # serviceusage.services.use on the project can run the dataset-scoped fallback.
+    session = http_session or create_authorized_session()
     bq_base = "https://bigquery.googleapis.com/bigquery/v2"
     gib = float(1024**3)
     collected: list[dict[str, Any]] = []
