@@ -48,11 +48,15 @@ fi
 
 FOUND=0
 for file_path in "${FILES[@]}"; do
-  if OUTPUT="$(grep -nEIH "${COMBINED_REGEX}" "${file_path}" || true)"; then
-    if [[ -n "${OUTPUT}" ]]; then
-      printf '%s\n' "${OUTPUT}"
-      FOUND=1
-    fi
+  rc=0
+  OUTPUT="$(grep -nEIH "${COMBINED_REGEX}" "${file_path}")" || rc=$?
+  if (( rc > 1 )); then
+    echo "Identifier hygiene check ERROR: grep failed (rc=${rc}) scanning ${file_path}." >&2
+    exit 2
+  fi
+  if [[ -n "${OUTPUT}" ]]; then
+    printf '%s\n' "${OUTPUT}"
+    FOUND=1
   fi
 done
 

@@ -7,6 +7,7 @@ from unittest import mock
 
 import pytest
 
+from airport_ops_demo.sandbox import infra
 from airport_ops_demo.sandbox.config import (
     SandboxConfig,
     load_config,
@@ -175,3 +176,57 @@ def test_dataplex_scripts_strip_mtls_and_attach_labels(monkeypatch: pytest.Monke
         )
         is True
     )
+
+
+def test_dataset_iam_idempotency_normalizes_legacy_roles(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert infra.canonical_dataset_role("roles/bigquery.dataViewer") == "READER"
+    assert infra.canonical_dataset_role("roles/bigquery.dataEditor") == "WRITER"
+    assert infra.canonical_dataset_role("roles/bigquery.dataOwner") == "OWNER"
+    assert (
+        infra.dataset_access_entry_matches(
+            {"userByEmail": "sa@example.iam.gserviceaccount.com", "role": "WRITER"},
+            entry_key="userByEmail",
+            entry_val="sa@example.iam.gserviceaccount.com",
+            role="roles/bigquery.dataEditor",
+        )
+        is True
+    )
+    assert (
+        infra.dataset_access_entry_matches(
+            {
+                "userByEmail": "sa@example.iam.gserviceaccount.com",
+                "role": "WRITER",
+                "condition": {"expression": "true"},
+            },
+            entry_key="userByEmail",
+            entry_val="sa@example.iam.gserviceaccount.com",
+            role="roles/bigquery.dataEditor",
+        )
+        is False
+    )
+
+    monkeypatch.setattr(infra, "get_access_token", lambda: "dummy-token")
+    monkeypatch.setattr(
+        infra.requests,
+        "get",
+        lambda *a, **kw: mock.Mock(
+            status_code=200,
+            json=lambda: {
+                "access": [
+                    {
+                        "userByEmail": "dataform@example-lakehouse-sandbox.iam.gserviceaccount.com",
+                        "role": "WRITER",
+                    }
+                ]
+            },
+        ),
+    )
+    patch_spy = mock.Mock()
+    monkeypatch.setattr(infra.requests, "patch", patch_spy)
+    infra._ensure_dataset_iam_member(
+        "example-lakehouse-sandbox",
+        "airport_silver",
+        "serviceAccount:dataform@example-lakehouse-sandbox.iam.gserviceaccount.com",
+        "roles/bigquery.dataEditor",
+    )
+    patch_spy.assert_not_called()

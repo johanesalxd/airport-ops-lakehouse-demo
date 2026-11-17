@@ -66,7 +66,12 @@ SALES_MEMBERS = Variable.get("airport_ops_sales_members", default_var="")
 def _resolve_principal_pair(members_csv: str, legacy_group: str) -> tuple[str, str]:
     first = next((part.strip() for part in members_csv.split(",") if part.strip()), "")
     if first:
-        iam_member = first if ":" in first else f"user:{first}"
+        if ":" in first:
+            iam_member = first
+        elif first.endswith(".gserviceaccount.com"):
+            iam_member = f"serviceAccount:{first}"
+        else:
+            iam_member = f"user:{first}"
         if iam_member.startswith("user:"):
             return iam_member, f"principal://goog/subject/{iam_member.split(':', 1)[1]}"
         if iam_member.startswith("group:"):

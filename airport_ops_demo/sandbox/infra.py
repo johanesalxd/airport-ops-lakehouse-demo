@@ -465,12 +465,13 @@ def _ensure_streaming_resources(cfg: SandboxConfig) -> None:
         )
 
     pubsub_agent = f"serviceAccount:service-{cfg.project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
-    for role in (
-        "roles/bigquery.dataEditor",
-        "roles/bigquery.metadataViewer",
-        "roles/pubsub.publisher",
-        "roles/pubsub.subscriber",
-    ):
+    _ensure_dataset_iam_member(
+        cfg.project_id, cfg.ds_bronze, pubsub_agent, "roles/bigquery.dataEditor"
+    )
+    _ensure_dataset_iam_member(
+        cfg.project_id, cfg.ds_bronze, pubsub_agent, "roles/bigquery.metadataViewer"
+    )
+    for role in ("roles/pubsub.publisher", "roles/pubsub.subscriber"):
         _ensure_project_iam_member(cfg.project_id, pubsub_agent, role)
 
     if run_cmd(
@@ -697,6 +698,41 @@ def _ensure_dataset_iam_member(
     project_id: str, dataset_id: str, member: str, role: str
 ) -> None:
     """Idempotently add an unconditional dataset access entry preserving v3 conditions."""
+_BQ_DATASET_ROLE_ALIASES = {
+    "roles/bigquery.dataViewer": "READER",
+    "roles/bigquery.dataEditor": "WRITER",
+    "roles/bigquery.dataOwner": "OWNER",
+}
+
+
+def canonical_dataset_role(role: str | None) -> str:
+    """Normalize BigQuery dataset IAM role aliases (`roles/bigquery.data*` <-> legacy)."""
+    if not role:
+        return ""
+    return _BQ_DATASET_ROLE_ALIASES.get(role, role)
+
+
+def dataset_access_entry_matches(
+    item: dict[str, Any],
+    *,
+    entry_key: str,
+    entry_val: str,
+    role: str,
+) -> bool:
+    """Return True when an unconditional BigQuery dataset ACL entry matches member + role."""
+    if item.get("condition"):
+        return False
+    if canonical_dataset_role(item.get("role")) != canonical_dataset_role(role):
+        return False
+    return str(item.get(entry_key, "")).lower() == entry_val.lower()
+
+
+def _ensure_dataset_iam_member(
+    project_id: str,
+    dataset_id: str,
+    member: str,
+    role: str,
+) -> None:
     norm = normalize_member(member)
     if norm.startswith("group:"):
         entry_key = "groupByEmail"
@@ -723,9 +759,9 @@ def _ensure_dataset_iam_member(
         ds_json = get_resp.json()
         access = list(ds_json.get("access", []))
         already = any(
-            not item.get("condition")
-            and item.get("role") == role
-            and item.get(entry_key) == entry_val
+            dataset_access_entry_matches(
+                item, entry_key=entry_key, entry_val=entry_val, role=role
+            )
             for item in access
         )
         if already:
@@ -928,9 +964,15 @@ def _setup_analytics_hub_showcase(cfg: SandboxConfig) -> dict[str, str]:
         token = get_access_token()
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         url = f"{BQ_API_ROOT}/projects/{cfg.project_id}/datasets/{source_ds}"
-        ds_json = requests.get(
+        get_resp = requests.get(
             url, headers=headers, params={"accessPolicyVersion": "3"}, timeout=30
-        ).json()
+        )
+        if get_resp.status_code != 200:
+            raise RuntimeError(
+                f"Dataset GET failed for {cfg.project_id}.{source_ds}: "
+                f"HTTP {get_resp.status_code} {get_resp.text[:200]}"
+            )
+        ds_json = get_resp.json()
         access = list(ds_json.get("access", []))
         already = any(
             (item.get("dataset") or {}).get("dataset", {}).get("datasetId") == cfg.ds_share

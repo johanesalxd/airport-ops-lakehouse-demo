@@ -12,9 +12,11 @@ from airport_ops_demo.sandbox import cli
 from airport_ops_demo.sandbox.config import SandboxConfig
 from airport_ops_demo.sandbox.dataform_runner import (
     PIPELINE_STAGES,
+    DataformClient,
     build_compilation_config,
     build_invocation_payload,
     discover_workspace_files,
+    normalize_member,
     resolve_default_principals,
     run_dataform_pipeline,
     select_stages,
@@ -55,6 +57,11 @@ def test_discover_workspace_files_filters_non_dataform_paths(tmp_path: Path) -> 
 
 
 def test_principal_normalization_and_data_policy_syntax() -> None:
+    assert normalize_member("alice@example.com") == "user:alice@example.com"
+    assert (
+        normalize_member("runner@example-lakehouse-sandbox.iam.gserviceaccount.com")
+        == "serviceAccount:runner@example-lakehouse-sandbox.iam.gserviceaccount.com"
+    )
     assert to_data_policy_principal("alice@example.com") == "principal://goog/subject/alice@example.com"
     assert (
         to_data_policy_principal("group:airport-admins@example.com")
@@ -62,7 +69,7 @@ def test_principal_normalization_and_data_policy_syntax() -> None:
     )
     assert (
         to_data_policy_principal(
-            "serviceAccount:runner@example-lakehouse-sandbox.iam.gserviceaccount.com"
+            "runner@example-lakehouse-sandbox.iam.gserviceaccount.com"
         )
         == "principal://iam.googleapis.com/projects/-/serviceAccounts/"
         "runner@example-lakehouse-sandbox.iam.gserviceaccount.com"
@@ -156,3 +163,31 @@ def test_cli_project_flags_and_w3_probe_fail_closed(monkeypatch: pytest.MonkeyPa
         _sample_cfg(),
     )
     assert rendered == "SELECT 'example-lakehouse-sandbox', 'us-central1', 'sandbox-elt-cap', 'airport_ops_control'"
+
+
+def test_ensure_workspace_recreates_on_409() -> None:
+    client = DataformClient(
+        "example-lakehouse-sandbox",
+        "us-central1",
+        "repo",
+        token_provider=lambda: "dummy",
+    )
+    calls: list[tuple[str, str]] = []
+
+    def fake_request(method: str, path: str, **kwargs: object) -> tuple[int, dict[str, str]]:
+        calls.append((method, path))
+        if len(calls) == 1:
+            return 409, {"error": "already exists"}
+        if method == "DELETE":
+            return 200, {}
+        return 200, {"name": f"{client.repo_name}/workspaces/ws"}
+
+    with mock.patch.object(client, "_request", side_effect=fake_request):
+        ws_name = client.ensure_workspace("ws")
+
+    assert ws_name == f"{client.repo_name}/workspaces/ws"
+    assert calls == [
+        ("POST", f"{client.repo_name}/workspaces"),
+        ("DELETE", f"{client.repo_name}/workspaces/ws"),
+        ("POST", f"{client.repo_name}/workspaces"),
+    ]

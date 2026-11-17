@@ -58,12 +58,14 @@ WORKFLOW_POLL_TIMEOUT_S = 1800
 
 
 def normalize_member(principal: str) -> str:
-    """Normalize an IAM principal string, defaulting bare emails to `user:`."""
+    """Normalize an IAM principal string, inferring `serviceAccount:`/`user:` when unprefixed."""
     cleaned = principal.strip()
     if not cleaned:
         return ""
     if ":" in cleaned or cleaned.startswith(("principal://", "principalSet://")):
         return cleaned
+    if cleaned.endswith(".gserviceaccount.com"):
+        return f"serviceAccount:{cleaned}"
     return f"user:{cleaned}"
 
 
@@ -304,8 +306,8 @@ class DataformClient:
             )
         return body.get("name", self.repo_name)
 
-    def ensure_workspace(self, workspace_id: str) -> str:
-        """Create Dataform workspace if absent and return its resource name."""
+    def ensure_workspace(self, workspace_id: str, *, recreate: bool = True) -> str:
+        """Create a clean Dataform workspace (recreating stale workspaces by default)."""
         ws_name = f"{self.repo_name}/workspaces/{workspace_id}"
         code, body = self._request(
             "POST",
@@ -313,6 +315,19 @@ class DataformClient:
             body={},
             params={"workspaceId": workspace_id},
         )
+        if code == 409 and recreate:
+            del_code, del_body = self._request("DELETE", ws_name)
+            if del_code not in (200, 204, 404):
+                raise RuntimeError(
+                    f"Failed to reset stale Dataform workspace {ws_name} "
+                    f"(HTTP {del_code}): {del_body}"
+                )
+            code, body = self._request(
+                "POST",
+                f"{self.repo_name}/workspaces",
+                body={},
+                params={"workspaceId": workspace_id},
+            )
         if code in (200, 409):
             return body.get("name", ws_name)
         raise RuntimeError(
