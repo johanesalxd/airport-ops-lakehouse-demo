@@ -694,10 +694,6 @@ def _ensure_connection_iam_member(
     _retry_on_iam_propagation(_apply)
 
 
-def _ensure_dataset_iam_member(
-    project_id: str, dataset_id: str, member: str, role: str
-) -> None:
-    """Idempotently add an unconditional dataset access entry preserving v3 conditions."""
 _BQ_DATASET_ROLE_ALIASES = {
     "roles/bigquery.dataViewer": "READER",
     "roles/bigquery.dataEditor": "WRITER",
@@ -733,6 +729,7 @@ def _ensure_dataset_iam_member(
     member: str,
     role: str,
 ) -> None:
+    """Idempotently add an unconditional dataset access entry preserving v3 conditions."""
     norm = normalize_member(member)
     if norm.startswith("group:"):
         entry_key = "groupByEmail"
