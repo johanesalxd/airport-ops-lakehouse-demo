@@ -11,6 +11,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import google.auth
+from google.auth.transport.requests import AuthorizedSession
+
 MTLS_PREFIX = "Created enterprise-certificate-proxy"
 _PLACEHOLDER_PREFIXES = ("your-", "YOUR_")
 _PLACEHOLDER_DOMAINS = ("your-domain.example",)
@@ -77,6 +80,17 @@ def get_access_token() -> str:
     if not token:
         raise RuntimeError("gcloud auth print-access-token returned empty output")
     return token
+
+
+def create_authorized_session(quota_project_id: str | None = None) -> AuthorizedSession:
+    """Create a Cloud Platform AuthorizedSession anchored to ``quota_project_id``."""
+    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    if quota_project_id and hasattr(creds, "with_quota_project"):
+        creds = creds.with_quota_project(quota_project_id)
+    session = AuthorizedSession(creds)
+    if quota_project_id:
+        session.headers["x-goog-user-project"] = quota_project_id
+    return session
 
 
 def get_active_account() -> str:

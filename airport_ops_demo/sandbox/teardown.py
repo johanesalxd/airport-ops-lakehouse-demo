@@ -8,12 +8,10 @@ import urllib.parse
 from collections.abc import Callable
 from typing import Any
 
-import google.auth
 from google.api_core.exceptions import GoogleAPIError
-from google.auth.transport.requests import AuthorizedSession
 from google.cloud import bigquery
 
-from airport_ops_demo.sandbox.config import SandboxConfig
+from airport_ops_demo.sandbox.config import SandboxConfig, create_authorized_session
 from airport_ops_demo.sandbox.iam_testers import (
     JOB_LISTER_ROLE_ID,
     _is_tester_condition,
@@ -21,7 +19,6 @@ from airport_ops_demo.sandbox.iam_testers import (
 
 LOGGER = logging.getLogger(__name__)
 
-_CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 _CRM_BASE = "https://cloudresourcemanager.googleapis.com/v3"
 _COMPOSER_BASE = "https://composer.googleapis.com/v1"
 _DATAFORM_BASE = "https://dataform.googleapis.com/v1beta1"
@@ -54,11 +51,13 @@ _CLS_POLICY_NAMES: tuple[str, ...] = (
 )
 
 
-def _get_http_session(http_session: Any | None = None) -> Any:
+def _get_http_session(
+    http_session: Any | None = None,
+    quota_project_id: str | None = None,
+) -> Any:
     if http_session is not None:
         return http_session
-    creds, _ = google.auth.default(scopes=[_CLOUD_PLATFORM_SCOPE])
-    return AuthorizedSession(creds)
+    return create_authorized_session(quota_project_id=quota_project_id)
 
 
 def _get_bq_client(cfg: SandboxConfig, bq_client: Any | None = None) -> Any:
@@ -190,6 +189,64 @@ def _paginate(
         page_token = str(data.get("nextPageToken") or "")
         if not page_token:
             return True, items
+
+
+def _collect_data_policy_column_paths(
+    fields: list[dict[str, Any]],
+    prefix: str = "",
+) -> list[str]:
+    """Return dotted column paths that still carry BigQuery Data Policy attachments."""
+    cols: list[str] = []
+    for field in fields:
+        name = str(field.get("name", "")).strip()
+        if not name:
+            continue
+        path = f"{prefix}.{name}" if prefix else name
+        if field.get("dataPolicies"):
+            cols.append(path)
+        subfields = field.get("fields")
+        if isinstance(subfields, list) and subfields:
+            cols.extend(_collect_data_policy_column_paths(subfields, path))
+    return cols
+
+
+def _detach_dataset_data_policies(
+    session: Any,
+    client: Any,
+    cfg: SandboxConfig,
+    dataset_id: str,
+) -> None:
+    """Clear column-level data_policies before dataset deletion so Time Travel retains no locks."""
+    ds_enc = urllib.parse.quote(dataset_id, safe="")
+    ok, tables = _paginate(
+        session,
+        f"{_BQ_BASE}/projects/{cfg.project_id}/datasets/{ds_enc}/tables",
+        "tables",
+    )
+    if not ok:
+        return
+    for t_obj in tables:
+        if str(t_obj.get("type", "TABLE")).upper() in ("VIEW", "MATERIALIZED_VIEW"):
+            continue
+        tbl_id = str((t_obj.get("tableReference") or {}).get("tableId") or "")
+        if not tbl_id:
+            continue
+        st_tbl, tbl_meta = _request_json(
+            session,
+            "GET",
+            f"{_BQ_BASE}/projects/{cfg.project_id}/datasets/{ds_enc}/tables/{urllib.parse.quote(tbl_id, safe='')}",
+            expected_statuses=(200, 404),
+        )
+        if st_tbl != 200:
+            continue
+        cols = _collect_data_policy_column_paths((tbl_meta.get("schema") or {}).get("fields") or [])
+        for col in cols:
+            col_ref = ".".join(f"`{part}`" for part in col.split("."))
+            client.query(
+                f"ALTER TABLE `{cfg.project_id}.{dataset_id}.{tbl_id}` "
+                f"ALTER COLUMN {col_ref} SET OPTIONS (data_policies = [])",
+                job_config=bigquery.QueryJobConfig(use_query_cache=False),
+            ).result()
 
 
 def _assert_sandbox_guard(session: Any, cfg: SandboxConfig, confirm_project: str) -> str:
@@ -370,7 +427,7 @@ def teardown_sandbox(
     Preserves the project-level guard label ``sandbox=airport-ops`` ($0.00 metadata)
     so repeated runs remain idempotent while protecting non-sandbox projects.
     """
-    session = _get_http_session(http_session)
+    session = _get_http_session(http_session, quota_project_id=cfg.project_id)
     client = _get_bq_client(cfg, bq_client)
     project_number = _assert_sandbox_guard(session, cfg, confirm_project)
 
@@ -635,6 +692,7 @@ def teardown_sandbox(
             if dry_run:
                 removed.append(f"dataset:{cfg.project_id}.{ds}")
             else:
+                _detach_dataset_data_policies(session, client, cfg, ds)
                 _request_json(session, "DELETE", f"{get_url}?deleteContents=true", expected_statuses=(200, 204, 404))
                 removed.append(f"dataset:{cfg.project_id}.{ds}")
         return removed
@@ -1139,7 +1197,7 @@ def _verify_live_sandbox(
     )
     colab_ok = any(
         t.get("displayName") == cfg.colab_template_display_name
-        and (t.get("networkSpec") or {}).get("enableInternetAccess") is False
+        and (t.get("networkSpec") or {}).get("enableInternetAccess") in (None, False)
         for t in tpls
     )
     checks["colab_template"] = colab_ok
@@ -1255,7 +1313,7 @@ def verify_sandbox(
     bq_client: Any | None = None,
 ) -> dict[str, Any]:
     """Verify either active provisioned sandbox state or post-teardown $0.00/hr cleanliness."""
-    session = _get_http_session(http_session)
+    session = _get_http_session(http_session, quota_project_id=cfg.project_id)
     client = _get_bq_client(cfg, bq_client)
     if zero_cost:
         return _verify_zero_cost(session, client, cfg)

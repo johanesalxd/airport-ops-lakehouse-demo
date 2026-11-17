@@ -177,7 +177,15 @@ def test_grant_list_and_revoke_tester_lifecycle() -> None:
     assert "roles/viewer" not in proj_roles
     assert "roles/bigquery.dataEditor" not in proj_roles
     assert "roles/bigquery.filteredDataViewer" not in proj_roles
+    assert "roles/bigquery.connectionUser" in proj_roles
     assert "projects/sandbox-test-proj/roles/airportSandboxJobLister" in proj_roles
+    conn_bindings = [
+        b
+        for b in state["project_policy"]["bindings"]
+        if b.get("role") == "roles/bigquery.connectionUser" and "user:tester@example.com" in (b.get("members") or [])
+    ]
+    assert len(conn_bindings) == 1
+    assert "request.time < timestamp('2026-05-08T12:00:00Z')" in conn_bindings[0]["condition"]["expression"]
 
     # Only demo_scratch gets dataEditor; control gets metadataViewer
     scratch_roles = [e["role"] for e in state["datasets"]["demo_scratch"]["access"]]
@@ -207,7 +215,8 @@ def test_grant_list_and_revoke_tester_lifecycle() -> None:
     assert len(active) == 1
     assert active[0]["member"] == "user:tester@example.com"
     assert active[0]["expired"] is False
-    assert len(active[0]["roles"]) == 7
+    assert len(active[0]["roles"]) == 8
+    assert "roles/bigquery.connectionUser" in active[0]["roles"]
 
     expired = list_testers(
         cfg,

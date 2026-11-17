@@ -8,11 +8,12 @@ import json
 import os
 import subprocess
 import sys
+import urllib.parse
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from airport_ops_demo.sandbox.config import SandboxConfig, load_config
+from airport_ops_demo.sandbox.config import SandboxConfig, create_authorized_session, load_config
 from airport_ops_demo.sandbox.infra import provision_sandbox
 from airport_ops_demo.sandbox.preflight import run_preflight
 
@@ -178,6 +179,115 @@ def _run_w3_probe(cfg: SandboxConfig) -> dict[str, Any]:
     return result
 
 
+def _collect_dataset_storage_compression(
+    cfg: SandboxConfig,
+    *,
+    http_session: Any | None = None,
+) -> dict[str, Any]:
+    """Collect dataset-scoped logical vs physical storage metrics via BigQuery REST API."""
+    session = http_session or create_authorized_session(cfg.project_id)
+    bq_base = "https://bigquery.googleapis.com/bigquery/v2"
+    gib = float(1024**3)
+    collected: list[dict[str, Any]] = []
+
+    for ds in (cfg.ds_bronze, cfg.ds_silver, cfg.ds_gold, cfg.ds_control):
+        ds_quoted = urllib.parse.quote(ds, safe="")
+        ds_url = f"{bq_base}/projects/{cfg.project_id}/datasets/{ds_quoted}"
+        ds_resp = session.request("GET", ds_url, timeout=30)
+        if ds_resp.status_code == 404:
+            continue
+        if ds_resp.status_code != 200:
+            raise RuntimeError(f"HTTP {ds_resp.status_code} from GET {ds_url}: {ds_resp.text[:300]}")
+        ds_meta = ds_resp.json() or {}
+        billing_model = ds_meta.get("storageBillingModel") or "LOGICAL"
+
+        page_token: str | None = None
+        while True:
+            list_url = f"{ds_url}/tables?maxResults=100"
+            if page_token:
+                list_url += f"&pageToken={urllib.parse.quote(page_token, safe='')}"
+            list_resp = session.request("GET", list_url, timeout=30)
+            if list_resp.status_code != 200:
+                raise RuntimeError(
+                    f"HTTP {list_resp.status_code} from GET {list_url}: {list_resp.text[:300]}"
+                )
+            list_body = list_resp.json() or {}
+            for item in list_body.get("tables") or []:
+                table_id = str((item.get("tableReference") or {}).get("tableId") or "")
+                if not table_id:
+                    continue
+                tbl_url = f"{ds_url}/tables/{urllib.parse.quote(table_id, safe='')}"
+                tbl_resp = session.request("GET", tbl_url, timeout=30)
+                if tbl_resp.status_code != 200:
+                    continue
+                tbl = tbl_resp.json() or {}
+                total_logical = int(tbl.get("numTotalLogicalBytes") or tbl.get("numBytes") or 0)
+                if total_logical <= 0:
+                    continue
+                active_logical = int(tbl.get("numActiveLogicalBytes") or tbl.get("numBytes") or 0)
+                long_term_logical = int(
+                    tbl.get("numLongTermLogicalBytes") or tbl.get("numLongTermBytes") or 0
+                )
+                total_physical = int(tbl.get("numTotalPhysicalBytes") or 0)
+                active_physical = int(tbl.get("numActivePhysicalBytes") or 0)
+                time_travel_physical = int(tbl.get("numTimeTravelPhysicalBytes") or 0)
+                fail_safe_physical = max(
+                    0,
+                    total_physical
+                    - active_physical
+                    - time_travel_physical
+                    - int(tbl.get("numLongTermPhysicalBytes") or 0),
+                )
+                ratio = round(active_logical / active_physical, 2) if active_physical > 0 else None
+                savings_pct = round((total_logical - total_physical) * 100.0 / total_logical, 2)
+                collected.append(
+                    {
+                        "_sort_logical": total_logical,
+                        "dataset_name": ds,
+                        "table_name": table_id,
+                        "table_type": tbl.get("type") or item.get("type"),
+                        "storage_billing_model": billing_model,
+                        "total_rows": int(tbl.get("numRows") or 0),
+                        "total_logical_bytes": total_logical,
+                        "active_physical_bytes": active_physical,
+                        "total_logical_gib": round(total_logical / gib, 6),
+                        "active_logical_gib": round(active_logical / gib, 6),
+                        "long_term_logical_gib": round(long_term_logical / gib, 6),
+                        "total_physical_gib": round(total_physical / gib, 6),
+                        "active_physical_gib": round(active_physical / gib, 6),
+                        "time_travel_physical_gib": round(time_travel_physical / gib, 6),
+                        "fail_safe_physical_gib": round(fail_safe_physical / gib, 6),
+                        "active_compression_ratio": ratio,
+                        "net_physical_savings_pct": savings_pct,
+                    }
+                )
+            page_token = list_body.get("nextPageToken")
+            if not page_token:
+                break
+
+    collected.sort(key=lambda r: (-r["_sort_logical"], r["dataset_name"], r["table_name"]))
+    for row in collected:
+        row.pop("_sort_logical", None)
+    return {
+        "ok": True,
+        "source": "dataset_tables_rest_fallback",
+        "sql": str(_repo_root() / "demos/sql/storage_compression.sql"),
+        "row_count": len(collected),
+        "rows": collected[:25],
+    }
+
+
+def _run_storage_compression_demo(cfg: SandboxConfig) -> dict[str, Any]:
+    from google.api_core.exceptions import Forbidden
+
+    try:
+        res = _run_sql_demo("demos/sql/storage_compression.sql", cfg)
+        res["source"] = "information_schema_table_storage"
+        return res
+    except Forbidden:
+        return _collect_dataset_storage_compression(cfg)
+
+
 def _run_demo_target(target: str, cfg: SandboxConfig) -> dict[str, Any]:
     if target == "w3-probe":
         return _run_w3_probe(cfg)
@@ -188,7 +298,7 @@ def _run_demo_target(target: str, cfg: SandboxConfig) -> dict[str, Any]:
     if target == "slot-attribution":
         return _run_sql_demo("demos/sql/proportional_slot_attribution.sql", cfg)
     if target == "storage-compression":
-        return _run_sql_demo("demos/sql/storage_compression.sql", cfg)
+        return _run_storage_compression_demo(cfg)
     raise ValueError(f"Unsupported demo target: {target}")
 
 

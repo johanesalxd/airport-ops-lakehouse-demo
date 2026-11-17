@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import requests
+from google.api_core.client_options import ClientOptions
 from google.cloud import bigquery, bigquery_analyticshub_v1
 from google.cloud.bigquery_analyticshub_v1 import types as ah_types
 from google.cloud.exceptions import GoogleCloudError, NotFound
@@ -31,6 +32,7 @@ from airport_ops_demo.sandbox.dataform_runner import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BQ_CONN_API_ROOT = "https://bigqueryconnection.googleapis.com/v1"
 BQ_API_ROOT = "https://bigquery.googleapis.com/bigquery/v2"
+CRM_API_ROOT = "https://cloudresourcemanager.googleapis.com/v3"
 
 BASE_APIS: tuple[str, ...] = (
     "bigquery.googleapis.com",
@@ -96,16 +98,56 @@ def _stamp_project_guard_label(cfg: SandboxConfig) -> None:
     print(
         f">> Stamping project guard label {cfg.guard_label_key}={cfg.guard_label_value}..."
     )
-    run_cmd(
-        [
-            "gcloud",
-            "projects",
-            "update",
-            cfg.project_id,
-            f"--update-labels={cfg.guard_label_key}={cfg.guard_label_value}",
-            "--quiet",
-        ]
+    token = get_access_token()
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    proj_url = f"{CRM_API_ROOT}/projects/{cfg.project_id}"
+    get_resp = requests.get(proj_url, headers=headers, timeout=30)
+    if get_resp.status_code != 200:
+        raise RuntimeError(
+            f"CRM v3 GET project failed for {cfg.project_id}: "
+            f"HTTP {get_resp.status_code} {get_resp.text[:240]}"
+        )
+    proj_data = get_resp.json()
+    labels = dict(proj_data.get("labels") or {})
+    if labels.get(cfg.guard_label_key) == cfg.guard_label_value:
+        return
+    labels[cfg.guard_label_key] = cfg.guard_label_value
+    patch_body: dict[str, Any] = {"labels": labels}
+    if proj_data.get("etag"):
+        patch_body["etag"] = proj_data["etag"]
+    patch_resp = requests.patch(
+        proj_url,
+        headers=headers,
+        params={"updateMask": "labels"},
+        json=patch_body,
+        timeout=30,
     )
+    if patch_resp.status_code != 200:
+        raise RuntimeError(
+            f"CRM v3 PATCH labels failed for {cfg.project_id}: "
+            f"HTTP {patch_resp.status_code} {patch_resp.text[:240]}"
+        )
+    op = patch_resp.json()
+    op_name = str(op.get("name") or "")
+    if op_name.startswith("operations/") and not op.get("done"):
+        deadline = time.monotonic() + 60.0
+        while not op.get("done"):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Timed out waiting for project label LRO {op_name}"
+                )
+            time.sleep(2.0)
+            poll_resp = requests.get(
+                f"{CRM_API_ROOT}/{op_name}", headers=headers, timeout=30
+            )
+            if poll_resp.status_code != 200:
+                raise RuntimeError(
+                    f"CRM v3 LRO poll failed for {op_name}: "
+                    f"HTTP {poll_resp.status_code} {poll_resp.text[:240]}"
+                )
+            op = poll_resp.json()
+    if op.get("error"):
+        raise RuntimeError(f"CRM v3 project label update failed: {op['error']}")
 
 
 def _configure_project_options_and_metadata(cfg: SandboxConfig) -> None:
@@ -321,12 +363,23 @@ def _ensure_bucket(
             "--uniform-bucket-level-access",
             "--public-access-prevention",
             "--soft-delete-duration=0",
-            f"--labels={label_arg}",
             "--quiet",
         ]
         if enable_autoclass:
             cmd.append("--enable-autoclass")
         run_cmd(cmd)
+        run_cmd(
+            [
+                "gcloud",
+                "storage",
+                "buckets",
+                "update",
+                uri,
+                f"--project={cfg.project_id}",
+                f"--update-labels={label_arg}",
+                "--quiet",
+            ]
+        )
         print(f"   - Created bucket {uri} (autoclass={enable_autoclass})")
     else:
         cmd = [
@@ -1000,7 +1053,9 @@ def _setup_analytics_hub_showcase(cfg: SandboxConfig) -> dict[str, str]:
                     f"HTTP {patch_resp.status_code} {patch_resp.text[:200]}"
                 )
 
-    ah_client = bigquery_analyticshub_v1.AnalyticsHubServiceClient()
+    ah_client = bigquery_analyticshub_v1.AnalyticsHubServiceClient(
+        client_options=ClientOptions(quota_project_id=cfg.project_id)
+    )
     parent = f"projects/{cfg.project_id}/locations/{cfg.region}"
     exchange_name = f"{parent}/dataExchanges/{cfg.analytics_hub_exchange}"
     try:

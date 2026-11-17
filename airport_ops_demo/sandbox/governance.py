@@ -9,16 +9,13 @@ import urllib.parse
 from collections.abc import Callable
 from typing import Any
 
-import google.auth
 from google.api_core.exceptions import GoogleAPIError
-from google.auth.transport.requests import AuthorizedSession
 from google.cloud import bigquery
 
-from airport_ops_demo.sandbox.config import SandboxConfig
+from airport_ops_demo.sandbox.config import SandboxConfig, create_authorized_session
 
 LOGGER = logging.getLogger(__name__)
 
-_CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 _BQ_RESERVATION_BASE = "https://bigqueryreservation.googleapis.com/v1"
 _SERVICE_USAGE_BASE = "https://serviceusage.googleapis.com/v1beta1"
 _CLOUD_QUOTAS_BASE = "https://cloudquotas.googleapis.com/v1"
@@ -79,11 +76,21 @@ _OVERRIDE_DENIAL_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
-def _get_http_session(http_session: Any | None = None) -> Any:
+def matches_reservation_id(actual: str | None, expected: str) -> bool:
+    """Return True if BigQuery ``reservation_id`` matches bare, ``project:loc.id``, or path form."""
+    if not actual or not expected:
+        return False
+    val = str(actual).strip()
+    return val == expected or val.endswith((f"/{expected}", f".{expected}"))
+
+
+def _get_http_session(
+    http_session: Any | None = None,
+    quota_project_id: str | None = None,
+) -> Any:
     if http_session is not None:
         return http_session
-    creds, _ = google.auth.default(scopes=[_CLOUD_PLATFORM_SCOPE])
-    return AuthorizedSession(creds)
+    return create_authorized_session(quota_project_id=quota_project_id)
 
 
 def _get_bq_client(cfg: SandboxConfig, bq_client: Any | None = None) -> Any:
@@ -271,10 +278,7 @@ def _ensure_reservation_and_assignment(
         )
         job.result()
         canary_res_id = getattr(job, "reservation_id", None)
-        if canary_res_id and (
-            canary_res_id == cfg.reservation_id
-            or canary_res_id.endswith(f"/{cfg.reservation_id}")
-        ):
+        if matches_reservation_id(canary_res_id, cfg.reservation_id):
             break
         if time.monotonic() >= deadline:
             raise TimeoutError(
@@ -628,7 +632,7 @@ def setup_governance_guardrails(
     assignment, enforces ``DENY_OVERRIDE_TO_NONE``, sets the ``QueryUsagePerDay``
     backstop quota, and ensures the internal-only Colab Enterprise runtime template.
     """
-    session = _get_http_session(http_session)
+    session = _get_http_session(http_session, quota_project_id=cfg.project_id)
     client = _get_bq_client(cfg, bq_client)
 
     reservation_res = _ensure_reservation_and_assignment(
@@ -684,10 +688,7 @@ def probe_override(
     )
     pos_job.result()
     pos_res = getattr(pos_job, "reservation_id", None)
-    pos_ok = bool(
-        pos_res
-        and (pos_res == cfg.reservation_id or str(pos_res).endswith(f"/{cfg.reservation_id}"))
-    )
+    pos_ok = matches_reservation_id(pos_res, cfg.reservation_id)
 
     neg_sql = "SET @@reservation='none'; SELECT 1;"
     neg_job = None
@@ -755,7 +756,7 @@ def get_governance_status(
     bq_client: Any | None = None,
 ) -> dict[str, Any]:
     """Inspect current reservation, override mode, quota override, and Colab template status."""
-    session = _get_http_session(http_session)
+    session = _get_http_session(http_session, quota_project_id=cfg.project_id)
     client = _get_bq_client(cfg, bq_client)
 
     parent = f"projects/{cfg.project_id}/locations/{cfg.region}"

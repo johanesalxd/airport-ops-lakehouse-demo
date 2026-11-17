@@ -9,15 +9,12 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-import google.auth
-from google.auth.transport.requests import AuthorizedSession
 from google.cloud import bigquery
 
-from airport_ops_demo.sandbox.config import SandboxConfig
+from airport_ops_demo.sandbox.config import SandboxConfig, create_authorized_session
 
 LOGGER = logging.getLogger(__name__)
 
-_CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 _CRM_BASE = "https://cloudresourcemanager.googleapis.com/v3"
 _IAM_BASE = "https://iam.googleapis.com/v1"
 _BQ_BASE = "https://bigquery.googleapis.com/bigquery/v2"
@@ -41,6 +38,7 @@ _EXPIRY_EXPR_RE = re.compile(r"timestamp\('([^']+)'\)")
 _PROJECT_TESTER_ROLES: tuple[str, ...] = (
     "roles/bigquery.jobUser",
     "roles/bigquery.studioUser",
+    "roles/bigquery.connectionUser",
     "roles/dataplex.catalogViewer",
     "roles/dataplex.dataScanDataViewer",
     "roles/datalineage.viewer",
@@ -87,11 +85,13 @@ def normalize_member(member: str) -> str:
     return normalized
 
 
-def _get_http_session(http_session: Any | None = None) -> Any:
+def _get_http_session(
+    http_session: Any | None = None,
+    quota_project_id: str | None = None,
+) -> Any:
     if http_session is not None:
         return http_session
-    creds, _ = google.auth.default(scopes=[_CLOUD_PLATFORM_SCOPE])
-    return AuthorizedSession(creds)
+    return create_authorized_session(quota_project_id=quota_project_id)
 
 
 def _get_bq_client(cfg: SandboxConfig, bq_client: Any | None = None) -> Any:
@@ -219,7 +219,7 @@ def _remove_tester_member_from_policy(
 
 def ensure_job_lister_role(cfg: SandboxConfig, *, http_session: Any | None = None) -> str:
     """Create, undelete, or verify the single-permission ``airportSandboxJobLister`` custom role."""
-    session = _get_http_session(http_session)
+    session = _get_http_session(http_session, quota_project_id=cfg.project_id)
     role_name = f"projects/{cfg.project_id}/roles/{JOB_LISTER_ROLE_ID}"
     role_url = f"{_IAM_BASE}/{role_name}"
 
@@ -569,7 +569,7 @@ def grant_tester(
         raise ValueError(f"rls_role must be 'sales', 'admin', or 'none'; got {rls_role!r}")
 
     norm_member = normalize_member(member)
-    session = _get_http_session(http_session)
+    session = _get_http_session(http_session, quota_project_id=cfg.project_id)
     client = _get_bq_client(cfg, bq_client)
 
     now_dt = (now_fn() if now_fn else datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -640,27 +640,17 @@ def grant_tester(
         session, cfg, cfg.ds_control, "roles/bigquery.metadataViewer", norm_member, condition
     )
 
+    # BigQuery Connection resources reject IAM Conditions (HTTP 400 "Can't set
+    # conditional policy on this resource"), so roles/bigquery.connectionUser is
+    # granted via the project-level v3 conditional policy above to preserve TTL enforcement.
     conn_res = f"projects/{cfg.project_id}/locations/{cfg.region}/connections/{cfg.spark_connection}"
-
-    def _get_conn_policy() -> dict[str, Any]:
-        _, pol = _request_json(
-            session,
-            "POST",
-            f"{_BQ_CONN_BASE}/{conn_res}:getIamPolicy",
-            json={"options": {"requestedPolicyVersion": 3}},
-            expected_statuses=(200,),
-        )
-        return pol
-
-    conn_result = _set_iam_conditional_v3(
-        session,
-        f"{_BQ_CONN_BASE}/{conn_res}:setIamPolicy",
-        _get_conn_policy,
-        ["roles/bigquery.connectionUser"],
-        norm_member,
-        condition,
-        resource_label=conn_res,
-    )
+    conn_result = {
+        "resource": f"projects/{cfg.project_id}",
+        "connection": conn_res,
+        "roles": ["roles/bigquery.connectionUser"],
+        "conditional": True,
+        "scope": "project_conditional_ttl",
+    }
 
     sa_encoded = urllib.parse.quote(cfg.spark_runner_sa_email, safe="")
     sa_res = f"projects/{cfg.project_id}/serviceAccounts/{sa_encoded}"
@@ -715,7 +705,7 @@ def revoke_tester(
 ) -> dict[str, Any]:
     """Revoke all managed tester IAM bindings, dataset ACLs, SA/connection access, and RLS/CLS."""
     norm_member = normalize_member(member)
-    session = _get_http_session(http_session)
+    session = _get_http_session(http_session, quota_project_id=cfg.project_id)
     client = _get_bq_client(cfg, bq_client)
 
     proj_get_url = f"{_CRM_BASE}/projects/{cfg.project_id}:getIamPolicy"
@@ -829,7 +819,7 @@ def list_testers(
     now_fn: Callable[[], datetime] | None = None,
 ) -> list[dict[str, Any]]:
     """List testers holding managed TTL conditional bindings on the project IAM policy."""
-    session = _get_http_session(http_session)
+    session = _get_http_session(http_session, quota_project_id=cfg.project_id)
     now_dt = (now_fn() if now_fn else datetime.now(timezone.utc)).astimezone(timezone.utc)
 
     _, proj_pol = _request_json(

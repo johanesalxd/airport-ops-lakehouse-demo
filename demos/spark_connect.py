@@ -193,7 +193,10 @@ def run_spark_connect(args: argparse.Namespace) -> dict[str, Any]:
     subnetwork_uri = f"projects/{args.project}/regions/{region}/subnetworks/{subnet}"
 
     client = dataproc_v1.SessionControllerClient(
-        client_options=ClientOptions(api_endpoint=f"{region}-dataproc.googleapis.com")
+        client_options=ClientOptions(
+            api_endpoint=f"{region}-dataproc.googleapis.com",
+            quota_project_id=args.project,
+        )
     )
     lifecycle_state = ensure_clean_session_slot(client, session_name)
 

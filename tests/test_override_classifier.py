@@ -13,6 +13,7 @@ from airport_ops_demo.sandbox.config import SandboxConfig
 from airport_ops_demo.sandbox.governance import (
     classify_override_result,
     compute_quota_override_value,
+    matches_reservation_id,
     probe_override,
     setup_governance_guardrails,
 )
@@ -119,7 +120,7 @@ def test_probe_override_blocked_and_positive_control() -> None:
         if "w3_positive_canary" in sql:
             return _FakeJob(
                 job_id="pos-1",
-                reservation_id="projects/sandbox-test-proj/locations/us-central1/reservations/sandbox-elt-cap",
+                reservation_id="sandbox-test-proj:us-central1.sandbox-elt-cap",
             )
         if "SET @@reservation='none'" in sql:
             return _FakeJob(
@@ -133,6 +134,9 @@ def test_probe_override_blocked_and_positive_control() -> None:
     assert res["status"] == "BLOCKED"
     assert res["positive_control_ok"] is True
     assert res["script_job_id"] == "script-1"
+    assert matches_reservation_id("sandbox-test-proj:us-central1.sandbox-elt-cap", "sandbox-elt-cap") is True
+    assert matches_reservation_id("projects/p/locations/r/reservations/sandbox-elt-cap", "sandbox-elt-cap") is True
+    assert matches_reservation_id("other:us-central1.sandbox-elt-cap-2", "sandbox-elt-cap") is False
 
 
 def test_probe_override_detects_escape_via_jobs_by_user_not_jobs_by_project() -> None:
@@ -384,3 +388,60 @@ def test_setup_governance_rejects_unsafe_existing_colab_template(bad_template: d
             bq_client=_FakeBQClient(_bq_handler),
             sleep_fn=lambda _: None,
         )
+
+
+def test_storage_compression_falls_back_to_dataset_rest_on_forbidden(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from google.api_core.exceptions import Forbidden
+
+    from airport_ops_demo.sandbox import cli as sandbox_cli
+
+    cfg = _make_cfg()
+
+    class _FakeStorageHTTP:
+        def request(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+            assert method == "GET"
+            if url.endswith("/datasets/airport_silver"):
+                return _FakeResponse(200, {"storageBillingModel": "PHYSICAL"})
+            if url.endswith("/datasets/airport_silver/tables?maxResults=100"):
+                return _FakeResponse(
+                    200,
+                    {"tables": [{"tableReference": {"tableId": "slv_customer_feedback_enriched"}}]},
+                )
+            if url.endswith("/datasets/airport_silver/tables/slv_customer_feedback_enriched"):
+                return _FakeResponse(
+                    200,
+                    {
+                        "type": "TABLE",
+                        "numRows": "75",
+                        "numTotalLogicalBytes": "36858",
+                        "numActiveLogicalBytes": "36858",
+                        "numLongTermLogicalBytes": "0",
+                        "numTotalPhysicalBytes": "9644",
+                        "numActivePhysicalBytes": "9644",
+                        "numTimeTravelPhysicalBytes": "0",
+                        "numLongTermPhysicalBytes": "0",
+                    },
+                )
+            if "/datasets/" in url and "/tables" not in url:
+                return _FakeResponse(404)
+            raise AssertionError(f"Unexpected REST call: {url}")
+
+    monkeypatch.setattr(
+        sandbox_cli,
+        "_run_sql_demo",
+        lambda *_a, **_kw: (_ for _ in ()).throw(Forbidden("region-us-central1 TABLE_STORAGE denied")),
+    )
+    monkeypatch.setattr(sandbox_cli, "create_authorized_session", lambda _pid: _FakeStorageHTTP())
+
+    result = sandbox_cli._run_demo_target("storage-compression", cfg)
+    assert result["ok"] is True
+    assert result["source"] == "dataset_tables_rest_fallback"
+    assert result["row_count"] == 1
+    row = result["rows"][0]
+    assert row["dataset_name"] == "airport_silver"
+    assert row["table_name"] == "slv_customer_feedback_enriched"
+    assert row["storage_billing_model"] == "PHYSICAL"
+    assert row["active_compression_ratio"] == 3.82
+    assert row["net_physical_savings_pct"] == 73.83

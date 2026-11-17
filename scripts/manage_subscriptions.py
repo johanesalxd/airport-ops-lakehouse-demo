@@ -31,6 +31,7 @@ Usage:
 import argparse
 import sys
 
+from google.api_core.client_options import ClientOptions
 from google.cloud import bigquery_analyticshub_v1
 from google.cloud.bigquery_analyticshub_v1 import types
 
@@ -100,7 +101,9 @@ def main() -> None:
     print(f"Listing: {listing_name}\n")
 
     try:
-        client = bigquery_analyticshub_v1.AnalyticsHubServiceClient()
+        client = bigquery_analyticshub_v1.AnalyticsHubServiceClient(
+            client_options=ClientOptions(quota_project_id=args.publisher_project_id)
+        )
         if args.revoke:
             revoke_subscription(client, args.revoke)
         else:

@@ -26,6 +26,7 @@ Usage:
 import argparse
 import sys
 
+from google.api_core.client_options import ClientOptions
 from google.cloud import bigquery
 from google.cloud import bigquery_analyticshub_v1
 from google.cloud.bigquery_analyticshub_v1 import types
@@ -113,7 +114,9 @@ def main() -> None:
     print()
 
     try:
-        client = bigquery_analyticshub_v1.AnalyticsHubServiceClient()
+        client = bigquery_analyticshub_v1.AnalyticsHubServiceClient(
+            client_options=ClientOptions(quota_project_id=args.subscriber_project_id)
+        )
         subscribe(
             client,
             listing_name,

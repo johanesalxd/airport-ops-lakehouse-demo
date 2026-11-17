@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 
+from airport_ops_demo.sandbox import config as sandbox_config
 from airport_ops_demo.sandbox import infra
 from airport_ops_demo.sandbox.config import (
     SandboxConfig,
+    create_authorized_session,
     load_config,
     parse_gcloud_json,
     parse_gcloud_value,
@@ -230,3 +233,131 @@ def test_dataset_iam_idempotency_normalizes_legacy_roles(monkeypatch: pytest.Mon
         "roles/bigquery.dataEditor",
     )
     patch_spy.assert_not_called()
+
+
+def test_stamp_project_guard_label_uses_crm_v3_patch_and_polls_lro(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = SandboxConfig(project_id="example-lakehouse-sandbox", project_number="1234567890")
+    monkeypatch.setattr(infra, "get_access_token", lambda: "dummy-token")
+    monkeypatch.setattr(infra.time, "sleep", lambda _s: None)
+
+    get_calls: list[str] = []
+    patch_calls: list[dict[str, object]] = []
+
+    def fake_get(url: str, **kwargs: object) -> mock.Mock:
+        get_calls.append(url)
+        if url.endswith("/projects/example-lakehouse-sandbox"):
+            return mock.Mock(
+                status_code=200,
+                json=lambda: {"labels": {"env": "dev"}, "etag": "etag-1"},
+            )
+        assert url.endswith("/operations/lp.123")
+        return mock.Mock(status_code=200, json=lambda: {"name": "operations/lp.123", "done": True})
+
+    def fake_patch(url: str, **kwargs: object) -> mock.Mock:
+        patch_calls.append({"url": url, **kwargs})
+        return mock.Mock(
+            status_code=200,
+            json=lambda: {"name": "operations/lp.123", "done": False},
+        )
+
+    monkeypatch.setattr(infra.requests, "get", fake_get)
+    monkeypatch.setattr(infra.requests, "patch", fake_patch)
+
+    infra._stamp_project_guard_label(cfg)
+    assert len(patch_calls) == 1
+    assert patch_calls[0]["params"] == {"updateMask": "labels"}
+    assert patch_calls[0]["json"] == {
+        "labels": {"env": "dev", "sandbox": "airport-ops"},
+        "etag": "etag-1",
+    }
+    assert any(u.endswith("/operations/lp.123") for u in get_calls)
+
+
+def test_ensure_bucket_applies_labels_via_update_after_create(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = SandboxConfig(project_id="example-lakehouse-sandbox", project_number="1234567890")
+    cmds: list[list[str]] = []
+
+    def fake_run_cmd(cmd: list[str], *, check: bool = True, **kwargs: object) -> mock.Mock:
+        cmds.append(cmd)
+        if cmd[:4] == ["gcloud", "storage", "buckets", "describe"]:
+            return mock.Mock(returncode=1, stdout="", stderr="not found")
+        return mock.Mock(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(infra, "run_cmd", fake_run_cmd)
+    infra._ensure_bucket(cfg, cfg.iceberg_bucket, enable_autoclass=True)
+
+    assert len(cmds) == 3
+    create_cmd = cmds[1]
+    update_cmd = cmds[2]
+    assert create_cmd[:4] == ["gcloud", "storage", "buckets", "create"]
+    assert not any(arg.startswith("--labels=") for arg in create_cmd)
+    assert "--enable-autoclass" in create_cmd
+    assert update_cmd[:4] == ["gcloud", "storage", "buckets", "update"]
+    assert "--update-labels=sandbox=airport-ops" in update_cmd
+
+
+def test_create_authorized_session_anchors_quota_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_creds = mock.Mock()
+    quota_creds = mock.Mock()
+    fake_creds.with_quota_project.return_value = quota_creds
+    monkeypatch.setattr(sandbox_config.google.auth, "default", lambda scopes=None: (fake_creds, None))
+
+    captured_creds: list[object] = []
+
+    class FakeSession:
+        def __init__(self, creds: object) -> None:
+            captured_creds.append(creds)
+            self.headers: dict[str, str] = {}
+
+    monkeypatch.setattr(sandbox_config, "AuthorizedSession", FakeSession)
+    sess = create_authorized_session("example-lakehouse-sandbox")
+    fake_creds.with_quota_project.assert_called_once_with("example-lakehouse-sandbox")
+    assert captured_creds == [quota_creds]
+    assert sess.headers["x-goog-user-project"] == "example-lakehouse-sandbox"
+
+
+def test_analytics_hub_setup_sets_quota_project_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = SandboxConfig(project_id="example-lakehouse-sandbox", project_number="1234567890")
+    monkeypatch.setattr(infra, "get_active_account", lambda: "tester@example.com")
+    monkeypatch.setattr(infra, "get_access_token", lambda: "dummy-token")
+    monkeypatch.setattr(
+        infra.requests,
+        "get",
+        lambda *a, **kw: mock.Mock(status_code=200, json=lambda: {"access": []}),
+    )
+    monkeypatch.setattr(
+        infra.requests,
+        "patch",
+        lambda *a, **kw: mock.Mock(status_code=200, text=""),
+    )
+
+    captured_opts: list[object] = []
+    fake_ah = mock.Mock()
+    fake_ah.create_data_exchange.return_value = SimpleNamespace(
+        name="projects/example-lakehouse-sandbox/locations/us-central1/dataExchanges/ex"
+    )
+    fake_ah.create_listing.return_value = SimpleNamespace(
+        name="projects/example-lakehouse-sandbox/locations/us-central1/dataExchanges/ex/listings/ls"
+    )
+
+    def fake_ah_cls(*, client_options: object = None, **kwargs: object) -> mock.Mock:
+        captured_opts.append(client_options)
+        return fake_ah
+
+    monkeypatch.setattr(infra.bigquery_analyticshub_v1, "AnalyticsHubServiceClient", fake_ah_cls)
+    fake_bq = mock.Mock()
+    fake_bq.query.return_value.result.return_value = [{"row_count": 12}]
+    monkeypatch.setattr(infra.bigquery, "Client", lambda **kw: fake_bq)
+
+    res = infra._setup_analytics_hub_showcase(cfg)
+    assert res["linked_dataset"] == "example-lakehouse-sandbox:bu_consumer_ops"
+    assert len(captured_opts) == 1
+    assert getattr(captured_opts[0], "quota_project_id", None) == "example-lakehouse-sandbox"

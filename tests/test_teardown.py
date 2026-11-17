@@ -295,7 +295,9 @@ def test_verify_sandbox_live_checks() -> None:
                         "notebookRuntimeTemplates": [
                             {
                                 "displayName": "airport-ops-sandbox-runtime",
-                                "networkSpec": {"enableInternetAccess": False},
+                                "networkSpec": {
+                                    "network": "projects/sandbox-test-proj/global/networks/sandbox-vpc"
+                                },
                             }
                         ]
                     },
@@ -359,6 +361,28 @@ def test_verify_sandbox_live_checks() -> None:
     bad_res = verify_sandbox(cfg, zero_cost=False, http_session=_LiveHTTP(), bq_client=_FakeBQClient(_bad_dq))
     assert bad_res["ok"] is False
     assert "dq_no_missing_load_scan_28_failures" in bad_res["remaining"]
+
+    class _UnsafeInternetHTTP(_LiveHTTP):
+        def request(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+            if url.endswith("/notebookRuntimeTemplates"):
+                return _FakeResponse(
+                    200,
+                    {
+                        "notebookRuntimeTemplates": [
+                            {
+                                "displayName": "airport-ops-sandbox-runtime",
+                                "networkSpec": {"enableInternetAccess": True},
+                            }
+                        ]
+                    },
+                )
+            return super().request(method, url, **kwargs)
+
+    unsafe_res = verify_sandbox(
+        cfg, zero_cost=False, http_session=_UnsafeInternetHTTP(), bq_client=_FakeBQClient(_live_bq)
+    )
+    assert unsafe_res["ok"] is False
+    assert "colab_template" in unsafe_res["remaining"]
 
 
 def test_teardown_and_zero_cost_verify_handle_composer_schema_dataproc_gce_sql_and_cross_project_link() -> None:
@@ -570,3 +594,68 @@ def test_dataproc_regional_bucket_prefix_discovery_and_cleanup() -> None:
     assert "bucket:gs://dataproc-staging-us-central1-987654321-abcd1234" in zero["remaining"]
     assert "bucket:gs://dataproc-temp-us-central1-987654321-efgh5678" in zero["remaining"]
     assert "bucket:gs://dataproc-staging-europe-west1-987654321-other99" not in zero["remaining"]
+
+
+def test_teardown_detaches_column_data_policies_before_dataset_delete() -> None:
+    cfg = _make_cfg()
+    events: list[str] = []
+
+    class _DataPolicyHTTP:
+        def request(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+            if url.endswith("/v3/projects/sandbox-test-proj"):
+                return _FakeResponse(200, {"name": "projects/987654321", "labels": {"sandbox": "airport-ops"}})
+            if url.endswith("/datasets/airport_governance") and method == "GET":
+                return _FakeResponse(200, {"id": "airport_governance"})
+            if url.endswith("/datasets/airport_governance/tables") and method == "GET":
+                return _FakeResponse(
+                    200,
+                    {
+                        "tables": [
+                            {"type": "TABLE", "tableReference": {"tableId": "staff_directory"}},
+                            {"type": "VIEW", "tableReference": {"tableId": "staff_view"}},
+                        ]
+                    },
+                )
+            if url.endswith("/datasets/airport_governance/tables/staff_directory") and method == "GET":
+                return _FakeResponse(
+                    200,
+                    {
+                        "schema": {
+                            "fields": [
+                                {"name": "staff_id", "type": "STRING"},
+                                {"name": "ssn", "type": "STRING", "dataPolicies": [{"name": "p1"}]},
+                                {"name": "nested", "type": "RECORD", "fields": [{"name": "email", "type": "STRING", "dataPolicies": [{"name": "p2"}]}]},
+                            ]
+                        }
+                    },
+                )
+            if url.endswith("/datasets/airport_governance?deleteContents=true") and method == "DELETE":
+                events.append("delete_dataset:airport_governance")
+                return _FakeResponse(204)
+            if ":getIamPolicy" in url:
+                return _FakeResponse(200, {"version": 3, "bindings": []})
+            return _FakeResponse(404)
+
+    class _RecordingBQClient(_FakeBQClient):
+        def query(self, sql: str, job_config: Any = None) -> _FakeBQJob:
+            if "SET OPTIONS (data_policies = [])" in sql:
+                events.append(f"detach:{sql}")
+            elif sql.startswith("DROP DATA_POLICY"):
+                events.append(f"drop_dp:{sql}")
+            return super().query(sql, job_config=job_config)
+
+    bq = _RecordingBQClient()
+    teardown_sandbox(
+        cfg,
+        confirm_project="sandbox-test-proj",
+        http_session=_DataPolicyHTTP(),
+        bq_client=bq,
+        sleep_fn=lambda _: None,
+    )
+
+    detach_ssn = next(i for i, e in enumerate(events) if "ALTER COLUMN `ssn` SET OPTIONS (data_policies = [])" in e)
+    detach_nested = next(i for i, e in enumerate(events) if "ALTER COLUMN `nested`.`email` SET OPTIONS (data_policies = [])" in e)
+    del_ds = events.index("delete_dataset:airport_governance")
+    first_drop_dp = next(i for i, e in enumerate(events) if e.startswith("drop_dp:"))
+    assert detach_ssn < del_ds < first_drop_dp
+    assert detach_nested < del_ds < first_drop_dp
