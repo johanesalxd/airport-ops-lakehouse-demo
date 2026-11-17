@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 
+from airport_ops_demo import sandbox
 from airport_ops_demo.sandbox import cli
 from airport_ops_demo.sandbox.config import SandboxConfig
 from airport_ops_demo.sandbox.dataform_runner import (
@@ -155,8 +157,16 @@ def test_cli_project_flags_and_w3_probe_fail_closed(monkeypatch: pytest.MonkeyPa
     fake_gov = SimpleNamespace(
         probe_override=lambda cfg: {"status": "ALLOWED", "positive_control_ok": True}
     )
-    with mock.patch.dict("sys.modules", {"airport_ops_demo.sandbox.governance": fake_gov}):
-        assert cli.main(["demo", "w3-probe", "--json"]) == 1
+    monkeypatch.setattr(sandbox, "governance", fake_gov, raising=False)
+    monkeypatch.setitem(sys.modules, "airport_ops_demo.sandbox.governance", fake_gov)
+    assert cli.main(["demo", "w3-probe", "--json"]) == 1
+
+    fake_gov_pass = SimpleNamespace(
+        probe_override=lambda cfg: {"status": "BLOCKED", "positive_control_ok": True}
+    )
+    monkeypatch.setattr(sandbox, "governance", fake_gov_pass, raising=False)
+    monkeypatch.setitem(sys.modules, "airport_ops_demo.sandbox.governance", fake_gov_pass)
+    assert cli.main(["demo", "w3-probe", "--json"]) == 0
 
     rendered = cli.render_sql_template(
         "SELECT '${PROJECT_ID}', '${REGION}', '${RESERVATION_ID}', '${DS_CONTROL}'",
