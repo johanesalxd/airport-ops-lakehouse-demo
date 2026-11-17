@@ -42,20 +42,21 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 # Ensure local script directory is on sys.path to import generate_data_insights
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from generate_data_insights import (  # noqa: E402
+from generate_data_insights import (
     Dataplex,
     bq_set_labels,
     env,
+    parse_json_payload,
     slug,
     table_resource,
 )
@@ -70,6 +71,7 @@ def verify_table_columns(
     target = f"{project}:{dataset}.{table}"
     res = subprocess.run(
         ["bq", "show", "--format=json", target],
+        check=False,
         capture_output=True,
         text=True,
     )
@@ -81,13 +83,15 @@ def verify_table_columns(
         return False
 
     try:
-        table_meta = json.loads(res.stdout or "{}")
+        table_meta = parse_json_payload(res.stdout or "{}", {})
+        if not isinstance(table_meta, dict):
+            table_meta = {}
         fields = {
             f["name"]
             for f in table_meta.get("schema", {}).get("fields", [])
             if "name" in f
         }
-    except Exception as e:
+    except (KeyError, TypeError, ValueError) as e:
         print(f"   ! failed to parse schema for {target}: {e}", file=sys.stderr)
         return False
 
@@ -415,6 +419,9 @@ def main() -> int:
     location = env("REGION")
     gold_ds = env("DS_GOLD")
     gov_ds = env("DS_GOVERNANCE")
+    guard_key = os.environ.get("GUARD_LABEL_KEY", "sandbox")
+    guard_value = os.environ.get("GUARD_LABEL_VALUE", "airport-ops")
+    scan_labels = {guard_key: guard_value}
 
     export_table_name = args.export_table or os.environ.get(
         "DQ_EXPORT_TABLE", "dq_scan_results"
@@ -459,6 +466,7 @@ def main() -> int:
                 "data": {"resource": res},
                 "type": "DATA_QUALITY",
                 "description": description,
+                "labels": scan_labels,
                 "dataQualitySpec": dq_spec,
                 **on_demand,
             }
@@ -502,7 +510,7 @@ def main() -> int:
     if args.recommend_only:
         print(">> Mode: --recommend-only (querying :generateDataQualityRules on dp-*)")
         all_recs: dict[str, list[dict]] = {}
-        for table in rules_by_table.keys():
+        for table in rules_by_table:
             dp.refresh_token()
             profile_scan_id = f"dp-{slug(table)}"
             print(f"   - Querying recommendations from {profile_scan_id}...")
@@ -534,7 +542,7 @@ def main() -> int:
     # Optional: preview profile-based recommendations
     print(">> Checking baseline profile-based recommendations (non-fatal)...")
     all_recs: dict[str, list[dict]] = {}
-    for table in rules_by_table.keys():
+    for table in rules_by_table:
         dp.refresh_token()
         p_scan_id = f"dp-{slug(table)}"
         recs = generate_quality_rules(dp, p_scan_id)
@@ -569,13 +577,14 @@ def main() -> int:
             "data": {"resource": res},
             "type": "DATA_QUALITY",
             "description": description,
+            "labels": scan_labels,
             "dataQualitySpec": dq_spec,
             **on_demand,
         }
 
         print(f">> Setting up and running {scan_id} on {gold_ds}.{table} ({len(rules)} rules)...")
         if not dp.ensure_scan(
-            scan_id, scan_spec, update_mask="dataQualitySpec,description"
+            scan_id, scan_spec, update_mask="dataQualitySpec,description,labels"
         ):
             print(f"   ! failed to create/update scan {scan_id}", file=sys.stderr)
             failed += 1
@@ -618,14 +627,17 @@ def main() -> int:
 
         # Attach publishing labels to BigQuery table
         print(f"   >> Attaching Dataplex DQ publishing labels to {gold_ds}.{table}...")
-        bq_set_labels(
+        if not bq_set_labels(
             f"{project}:{gold_ds}.{table}",
             {
                 "dataplex-dq-published-scan": scan_id,
                 "dataplex-dq-published-project": project,
                 "dataplex-dq-published-location": location,
             },
-        )
+            strict=True,
+        ):
+            failed += 1
+            continue
         completed += 1
 
     print(f">> Done. completed={completed} failed={failed}")

@@ -38,9 +38,11 @@ REPOSITORY_ID = Variable.get(
     "airport_ops_dataform_repository_id",
     default_var="airport-ops-lakehouse-dataform",
 )
+WORKSPACE_ID = Variable.get("airport_ops_dataform_workspace_id", default_var="")
 GIT_COMMITISH = Variable.get("airport_ops_dataform_git_commitish", default_var="main")
 
 RAW_BUCKET = Variable.get("airport_ops_raw_bucket")
+ICEBERG_BUCKET = Variable.get("airport_ops_iceberg_bucket", default_var="")
 SPARK_CONNECTION = Variable.get("airport_ops_spark_connection")
 GEMINI_CONNECTION = Variable.get("airport_ops_gemini_connection")
 BIGLAKE_CONNECTION = Variable.get("airport_ops_biglake_connection")
@@ -55,8 +57,30 @@ ASSERTIONS_DATASET = Variable.get("airport_ops_assertions_dataset")
 GOVERNANCE_DATASET = Variable.get("airport_ops_governance_dataset")
 SHARE_DATASET = Variable.get("airport_ops_share_dataset", default_var="airport_share")
 
-ADMIN_GROUP = Variable.get("airport_ops_admin_group")
-SALES_GROUP = Variable.get("airport_ops_sales_group")
+ADMIN_GROUP = Variable.get("airport_ops_admin_group", default_var="")
+SALES_GROUP = Variable.get("airport_ops_sales_group", default_var="")
+ADMIN_MEMBERS = Variable.get("airport_ops_admin_members", default_var="")
+SALES_MEMBERS = Variable.get("airport_ops_sales_members", default_var="")
+
+
+def _resolve_principal_pair(members_csv: str, legacy_group: str) -> tuple[str, str]:
+    first = next((part.strip() for part in members_csv.split(",") if part.strip()), "")
+    if first:
+        iam_member = first if ":" in first else f"user:{first}"
+        if iam_member.startswith("user:"):
+            return iam_member, f"principal://goog/subject/{iam_member.split(':', 1)[1]}"
+        if iam_member.startswith("group:"):
+            return iam_member, f"principalSet://goog/group/{iam_member.split(':', 1)[1]}"
+        if iam_member.startswith("serviceAccount:"):
+            sa_email = iam_member.split(":", 1)[1]
+            return (
+                iam_member,
+                f"principal://iam.googleapis.com/projects/-/serviceAccounts/{sa_email}",
+            )
+        return iam_member, iam_member
+    if legacy_group:
+        return f"group:{legacy_group}", f"principalSet://goog/group/{legacy_group}"
+    return "", ""
 
 # Pipeline stages run in this order; each maps to a Dataform tag. Each stage runs
 # only the actions carrying its tag (transitive dependencies disabled), so the
@@ -97,6 +121,8 @@ def _invocation_config(tag: str) -> dict:
 
 def _compilation_config() -> dict:
     """Builds the Dataform compilation overrides from Airflow Variables."""
+    admin_member, admin_principal = _resolve_principal_pair(ADMIN_MEMBERS, ADMIN_GROUP)
+    sales_member, sales_principal = _resolve_principal_pair(SALES_MEMBERS, SALES_GROUP)
     return {
         "default_database": PROJECT_ID,
         "default_location": REGION,
@@ -106,6 +132,7 @@ def _compilation_config() -> dict:
             # run_id because a schedule=None DAG has no reliable data interval.
             "batchId": "{{ run_id }}",
             "rawBucket": RAW_BUCKET,
+            "icebergBucket": ICEBERG_BUCKET,
             "sparkConnection": SPARK_CONNECTION,
             "geminiConnection": GEMINI_CONNECTION,
             "biglakeConnection": BIGLAKE_CONNECTION,
@@ -117,10 +144,12 @@ def _compilation_config() -> dict:
             "aiDataset": AI_DATASET,
             "controlDataset": CONTROL_DATASET,
             "governanceDataset": GOVERNANCE_DATASET,
-            "adminGroup": f"group:{ADMIN_GROUP}",
-            "salesGroup": f"group:{SALES_GROUP}",
-            "adminPrincipal": f"principalSet://goog/group/{ADMIN_GROUP}",
-            "salesPrincipal": f"principalSet://goog/group/{SALES_GROUP}",
+            "adminGroup": admin_member,
+            "salesGroup": sales_member,
+            "adminPrincipal": admin_principal,
+            "salesPrincipal": sales_principal,
+            "adminMembers": ADMIN_MEMBERS,
+            "salesMembers": SALES_MEMBERS,
             "geminiEndpoint": "gemini-2.5-flash",
         },
     }
@@ -135,13 +164,24 @@ with models.DAG(
     default_args=default_args,
     tags=["airport", "lakehouse", "dataform", "demo"],
 ) as dag:
+    compile_source = (
+        {
+            "workspace": (
+                f"projects/{PROJECT_ID}/locations/{REGION}/"
+                f"repositories/{REPOSITORY_ID}/workspaces/{WORKSPACE_ID}"
+            )
+        }
+        if WORKSPACE_ID
+        else {"git_commitish": GIT_COMMITISH}
+    )
+
     compile_repo = DataformCreateCompilationResultOperator(
         task_id="compile_repo",
         project_id=PROJECT_ID,
         region=REGION,
         repository_id=REPOSITORY_ID,
         compilation_result={
-            "git_commitish": GIT_COMMITISH,
+            **compile_source,
             "code_compilation_config": _compilation_config(),
         },
     )

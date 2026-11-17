@@ -61,6 +61,9 @@ LRO_POLL_INTERVAL_S = 3  # separate fast polling for LRO mutations
 POLL_INTERVAL_S = 15
 
 
+MTLS_PREFIX = "Created enterprise-certificate-proxy"
+
+
 def env(name: str, required: bool = True, default: str | None = None) -> str:
     val = os.environ.get(name, default)
     if required and not val:
@@ -68,13 +71,33 @@ def env(name: str, required: bool = True, default: str | None = None) -> str:
     return val or ""
 
 
+def strip_mtls_lines(text: str) -> str:
+    return "\n".join(
+        line
+        for line in (text or "").splitlines()
+        if not line.lstrip().startswith(MTLS_PREFIX)
+    )
+
+
+def parse_json_payload(text: str, default: object) -> object:
+    cleaned = strip_mtls_lines(text).strip()
+    if not cleaned:
+        return default
+    candidates = [idx for idx in (cleaned.find("{"), cleaned.find("[")) if idx != -1]
+    if not candidates:
+        return default
+    return json.loads(cleaned[min(candidates) :])
+
+
 def access_token() -> str:
-    return subprocess.run(
+    stdout = subprocess.run(
         ["gcloud", "auth", "print-access-token"],
         check=True,
         capture_output=True,
         text=True,
-    ).stdout.strip()
+    ).stdout
+    lines = [line.strip() for line in strip_mtls_lines(stdout).splitlines() if line.strip()]
+    return lines[-1] if lines else ""
 
 
 class Dataplex:
@@ -207,24 +230,30 @@ def slug(name: str) -> str:
     return out[:50]
 
 
-def bq_set_labels(obj: str, labels: dict[str, str]) -> None:
+def bq_set_labels(
+    obj: str, labels: dict[str, str], *, strict: bool = False
+) -> bool:
     args = ["bq", "update"]
     for k, v in labels.items():
         args += ["--set_label", f"{k}:{v}"]
     args.append(obj)
-    res = subprocess.run(args, capture_output=True, text=True)
+    res = subprocess.run(args, check=False, capture_output=True, text=True)
     if res.returncode != 0:
+        level = "error" if strict else "non-fatal"
         print(
-            f"      ! could not set labels on {obj} (non-fatal): "
+            f"      ! could not set labels on {obj} ({level}): "
             f"{res.stderr.strip()[:160]}",
             file=sys.stderr,
         )
+        return False
+    return True
 
 
 def list_objects(project: str, dataset: str) -> list[tuple[str, str]]:
     """Return [(type, table_id), ...] for a dataset via `bq ls`."""
     res = subprocess.run(
         ["bq", "ls", "--format=json", "--max_results=1000", f"{project}:{dataset}"],
+        check=False,
         capture_output=True,
         text=True,
     )
@@ -234,7 +263,10 @@ def list_objects(project: str, dataset: str) -> list[tuple[str, str]]:
         )
         return []
     rows = []
-    for o in json.loads(res.stdout or "[]"):
+    parsed = parse_json_payload(res.stdout, [])
+    if not isinstance(parsed, list):
+        parsed = []
+    for o in parsed:
         tid = o.get("tableReference", {}).get("tableId", "")
         if tid:
             rows.append((o.get("type", ""), tid))
@@ -269,11 +301,14 @@ def main() -> int:
     project = env("PROJECT_ID")
     location = env("REGION")
     datasets = [env("DS_SILVER"), env("DS_GOLD"), env("DS_SEMANTIC")]
+    guard_key = os.environ.get("GUARD_LABEL_KEY", "sandbox")
+    guard_value = os.environ.get("GUARD_LABEL_VALUE", "airport-ops")
+    scan_labels = {guard_key: guard_value}
 
     dp = Dataplex(project, location)
     on_demand = {"executionSpec": {"trigger": {"onDemand": {}}}}
 
-    profiled = documented = failed = 0
+    profiled = documented = doc_skipped = failed = 0
 
     print(f">> Data insights for {project} ({location})")
     print(
@@ -295,36 +330,41 @@ def main() -> int:
 
             if is_table:
                 print(f"   - table {name}: profile + document")
-                # 1. profile (grounding)
+                # 1. profile (grounding — strict)
                 pid = f"dp-{slug(name)}"
                 pspec = {
                     "data": {"resource": res},
                     "type": "DATA_PROFILE",
+                    "labels": scan_labels,
                     "dataProfileSpec": {"catalogPublishingEnabled": True},
                     **on_demand,
                 }
                 if dp.ensure_scan(
-                    pid, pspec, update_mask="dataProfileSpec"
+                    pid, pspec, update_mask="dataProfileSpec,labels"
                 ) and dp.run_and_wait(pid, f"profile {name}"):
-                    bq_set_labels(
+                    if bq_set_labels(
                         f"{project}:{ds}.{name}",
                         {
                             "dataplex-dp-published-scan": pid,
                             "dataplex-dp-published-project": project,
                             "dataplex-dp-published-location": location,
                         },
-                    )
-                    profiled += 1
+                        strict=True,
+                    ):
+                        profiled += 1
+                    else:
+                        failed += 1
                 else:
                     failed += 1
             else:
                 print(f"   - view {name}: document only")
 
-            # 2. document (table or view)
+            # 2. document (table or view — non-fatal if Gemini Companion unavailable in region)
             did = f"doc-{slug(name)}"
             dspec = {
                 "data": {"resource": res},
                 "type": "DATA_DOCUMENTATION",
+                "labels": scan_labels,
                 "dataDocumentationSpec": {
                     "generationScopes": args.scope,
                     "catalogPublishingEnabled": True,
@@ -332,7 +372,7 @@ def main() -> int:
                 **on_demand,
             }
             if dp.ensure_scan(
-                did, dspec, update_mask="dataDocumentationSpec"
+                did, dspec, update_mask="dataDocumentationSpec,labels"
             ) and dp.run_and_wait(did, f"document {name}"):
                 if is_table:
                     bq_set_labels(
@@ -345,7 +385,12 @@ def main() -> int:
                     )
                 documented += 1
             else:
-                failed += 1
+                doc_skipped += 1
+                print(
+                    f"      ! WARNING: DATA_DOCUMENTATION scan skipped for {ds}.{name} "
+                    "(non-fatal; Gemini Companion/region or unsupported column type).",
+                    file=sys.stderr,
+                )
 
         if args.dataset_insights:
             print(f"   - dataset insights (relationship graph, Preview): {ds}")
@@ -354,11 +399,12 @@ def main() -> int:
             dsspec = {
                 "data": {"resource": dataset_resource(project, ds)},
                 "type": "DATA_DOCUMENTATION",
+                "labels": scan_labels,
                 "dataDocumentationSpec": {"catalogPublishingEnabled": True},
                 **on_demand,
             }
             if dp.ensure_scan(
-                dsid, dsspec, update_mask="dataDocumentationSpec"
+                dsid, dsspec, update_mask="dataDocumentationSpec,labels"
             ) and dp.run_and_wait(dsid, f"dataset {ds}"):
                 bq_set_labels(
                     f"{project}:{ds}",
@@ -370,9 +416,17 @@ def main() -> int:
                 )
                 documented += 1
             else:
-                failed += 1
+                doc_skipped += 1
+                print(
+                    f"      ! WARNING: dataset DATA_DOCUMENTATION scan skipped for {ds} "
+                    "(non-fatal; Gemini Companion/region unavailability).",
+                    file=sys.stderr,
+                )
 
-    print(f">> Done. profiled={profiled} documented={documented} failures={failed}")
+    print(
+        f">> Done. profiled={profiled} documented={documented} "
+        f"doc_skipped={doc_skipped} failures={failed}"
+    )
     print(
         "   View results in BigQuery Studio -> select a table/dataset -> Insights tab."
     )
