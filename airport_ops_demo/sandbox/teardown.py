@@ -249,6 +249,45 @@ def _detach_dataset_data_policies(
             ).result()
 
 
+_BQ_DATASET_CHILD_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    ("tables", "tables", "tableReference", "tableId"),
+    ("models", "models", "modelReference", "modelId"),
+    ("routines", "routines", "routineReference", "routineId"),
+)
+
+
+def _purge_cooldown_dataset_contents(
+    session: Any,
+    cfg: SandboxConfig,
+    dataset_id: str,
+) -> list[str]:
+    """Empty all tables/views/models/routines in an undelete-cooldown dataset ($0.00/hr)."""
+    ds_url = f"{_BQ_BASE}/projects/{cfg.project_id}/datasets/{urllib.parse.quote(dataset_id, safe='')}"
+    purged: list[str] = []
+    for endpoint, item_key, ref_key, id_key in _BQ_DATASET_CHILD_SPECS:
+        _, items = _paginate(session, f"{ds_url}/{endpoint}", item_key)
+        for item in items:
+            item_id = str((item.get(ref_key) or {}).get(id_key) or "")
+            if not item_id:
+                raise RuntimeError(
+                    f"Missing {ref_key}.{id_key} while purging {cfg.project_id}.{dataset_id}/{endpoint}: {item!r}"
+                )
+            _request_json(
+                session,
+                "DELETE",
+                f"{ds_url}/{endpoint}/{urllib.parse.quote(item_id, safe='')}",
+                expected_statuses=(200, 204, 404),
+            )
+            purged.append(f"{endpoint[:-1]}:{cfg.project_id}.{dataset_id}.{item_id}")
+
+        _, remaining_items = _paginate(session, f"{ds_url}/{endpoint}", item_key)
+        if remaining_items:
+            raise RuntimeError(
+                f"Cooldown dataset {cfg.project_id}.{dataset_id} still contains {len(remaining_items)} {endpoint}."
+            )
+    return purged
+
+
 def _assert_sandbox_guard(session: Any, cfg: SandboxConfig, confirm_project: str) -> str:
     """Enforce fail-closed confirmation and project label guard; returns project number."""
     if not confirm_project or confirm_project != cfg.project_id:
@@ -693,8 +732,27 @@ def teardown_sandbox(
                 removed.append(f"dataset:{cfg.project_id}.{ds}")
             else:
                 _detach_dataset_data_policies(session, client, cfg, ds)
-                _request_json(session, "DELETE", f"{get_url}?deleteContents=true", expected_statuses=(200, 204, 404))
-                removed.append(f"dataset:{cfg.project_id}.{ds}")
+                try:
+                    _request_json(
+                        session,
+                        "DELETE",
+                        f"{get_url}?deleteContents=true",
+                        expected_statuses=(200, 204, 404),
+                    )
+                    removed.append(f"dataset:{cfg.project_id}.{ds}")
+                except RuntimeError as exc:
+                    if "undelete cool down period" not in str(exc).lower():
+                        raise
+                    purged = _purge_cooldown_dataset_contents(session, cfg, ds)
+                    LOGGER.warning(
+                        "Dataset %s.%s is in BigQuery undelete cool down period and cannot be deleted yet; "
+                        "emptied %d child resource(s) ($0.00/hr).",
+                        cfg.project_id,
+                        ds,
+                        len(purged),
+                    )
+                    removed.extend(purged)
+                    removed.append(f"dataset_emptied_undelete_cooldown:{cfg.project_id}.{ds}")
         return removed
 
     # Step 9: BigQuery Data Policies (staff_*) AFTER datasets drop column attachments

@@ -659,3 +659,106 @@ def test_teardown_detaches_column_data_policies_before_dataset_delete() -> None:
     first_drop_dp = next(i for i, e in enumerate(events) if e.startswith("drop_dp:"))
     assert detach_ssn < del_ds < first_drop_dp
     assert detach_nested < del_ds < first_drop_dp
+
+
+def test_teardown_empties_undelete_cooldown_dataset_idempotently_and_keeps_verify_strict(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = _make_cfg()
+    state: dict[str, list[Any]] = {
+        "tables": [
+            {"type": "TABLE", "tableReference": {"tableId": "t1"}},
+            {"type": "VIEW", "tableReference": {"tableId": "v1"}},
+        ],
+        "models": [{"modelReference": {"modelId": "m1"}}],
+        "routines": [{"routineReference": {"routineId": "r1"}}],
+    }
+
+    class _CooldownHTTP:
+        def request(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+            if url.endswith("/v3/projects/sandbox-test-proj"):
+                return _FakeResponse(200, {"name": "projects/987654321", "labels": {"sandbox": "airport-ops"}})
+            if url.endswith("/datasets/airport_governance") and method == "GET":
+                return _FakeResponse(200, {"id": "airport_governance"})
+            if url.endswith("/datasets/airport_governance?deleteContents=true") and method == "DELETE":
+                return _FakeResponse(
+                    400,
+                    text="Dataset airport_governance has been undeleted, which is within the undelete cool down period of 604800 seconds.",
+                )
+            for key, ref_key, id_key in (
+                ("tables", "tableReference", "tableId"),
+                ("models", "modelReference", "modelId"),
+                ("routines", "routineReference", "routineId"),
+            ):
+                if url.endswith(f"/datasets/airport_governance/{key}") and method == "GET":
+                    return _FakeResponse(200, {key: list(state[key])})
+                if f"/datasets/airport_governance/{key}/" in url and method == "DELETE":
+                    item_id = url.rsplit("/", 1)[-1]
+                    state[key] = [x for x in state[key] if x[ref_key][id_key] != item_id]
+                    return _FakeResponse(204)
+            if "/datasets/airport_governance/tables/" in url and method == "GET":
+                return _FakeResponse(200, {"schema": {"fields": [{"name": "id", "type": "STRING"}]}})
+            if ":getIamPolicy" in url:
+                return _FakeResponse(200, {"version": 3, "bindings": []})
+            return _FakeResponse(404)
+
+    caplog.set_level("WARNING")
+    td1 = teardown_sandbox(
+        cfg, confirm_project="sandbox-test-proj", http_session=_CooldownHTTP(), bq_client=_FakeBQClient(), sleep_fn=lambda _: None
+    )
+    deleted_items = td1["deleted"]
+    assert "table:sandbox-test-proj.airport_governance.t1" in deleted_items
+    assert "table:sandbox-test-proj.airport_governance.v1" in deleted_items
+    assert "model:sandbox-test-proj.airport_governance.m1" in deleted_items
+    assert "routine:sandbox-test-proj.airport_governance.r1" in deleted_items
+    assert "dataset_emptied_undelete_cooldown:sandbox-test-proj.airport_governance" in deleted_items
+    assert "undelete cool down period" in caplog.text
+
+    # Second idempotent down also succeeds cleanly with 0 remaining child objects
+    td2 = teardown_sandbox(
+        cfg, confirm_project="sandbox-test-proj", http_session=_CooldownHTTP(), bq_client=_FakeBQClient(), sleep_fn=lambda _: None
+    )
+    assert "dataset_emptied_undelete_cooldown:sandbox-test-proj.airport_governance" in td2["deleted"]
+    assert not any(
+        item.startswith(("table:", "model:", "routine:")) for item in td2["deleted"]
+    )
+
+    # _verify_zero_cost remains strict and still reports the surviving dataset container
+    ver = verify_sandbox(cfg, zero_cost=True, http_session=_CooldownHTTP(), bq_client=_FakeBQClient())
+    assert ver["ok"] is False
+    assert ver["remaining"] == ["dataset:sandbox-test-proj.airport_governance"]
+
+    # Fails closed if any child object survives deletion inside a cooldown dataset
+    state["tables"] = [{"type": "TABLE", "tableReference": {"tableId": "stuck_t"}}]
+
+    class _StickyCooldownHTTP(_CooldownHTTP):
+        def request(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+            if "/datasets/airport_governance/tables/stuck_t" in url and method == "DELETE":
+                return _FakeResponse(204)
+            return super().request(method, url, **kwargs)
+
+    with pytest.raises(RuntimeError, match="still contains 1 tables"):
+        teardown_sandbox(
+            cfg, confirm_project="sandbox-test-proj", http_session=_StickyCooldownHTTP(), bq_client=_FakeBQClient(), sleep_fn=lambda _: None
+        )
+
+
+def test_teardown_still_raises_on_non_cooldown_dataset_delete_400() -> None:
+    cfg = _make_cfg()
+
+    class _Bad400HTTP:
+        def request(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+            if url.endswith("/v3/projects/sandbox-test-proj"):
+                return _FakeResponse(200, {"name": "projects/987654321", "labels": {"sandbox": "airport-ops"}})
+            if url.endswith("/datasets/airport_governance") and method == "GET":
+                return _FakeResponse(200, {"id": "airport_governance"})
+            if url.endswith("/datasets/airport_governance?deleteContents=true") and method == "DELETE":
+                return _FakeResponse(400, text="INVALID_ARGUMENT: unexpected bad request")
+            if ":getIamPolicy" in url:
+                return _FakeResponse(200, {"version": 3, "bindings": []})
+            return _FakeResponse(404)
+
+    with pytest.raises(RuntimeError, match="unexpected bad request"):
+        teardown_sandbox(
+            cfg, confirm_project="sandbox-test-proj", http_session=_Bad400HTTP(), bq_client=_FakeBQClient(), sleep_fn=lambda _: None
+        )
