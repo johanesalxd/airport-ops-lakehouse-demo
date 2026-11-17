@@ -254,7 +254,7 @@ def ensure_job_lister_role(cfg: SandboxConfig, *, http_session: Any | None = Non
     return role_name
 
 
-def _set_iam_with_version3_fallback(
+def _set_iam_conditional_v3(
     session: Any,
     set_url: str,
     policy_getter: Callable[[], dict[str, Any]],
@@ -264,55 +264,17 @@ def _set_iam_with_version3_fallback(
     *,
     resource_label: str,
 ) -> dict[str, Any]:
+    """Apply time-bounded v3 conditional IAM bindings; fail closed if conditions are rejected."""
     policy = policy_getter()
     candidate = _upsert_conditional_binding(policy, roles, member, condition)
-    try:
-        _request_json(
-            session,
-            "POST",
-            set_url,
-            json={"policy": candidate},
-            expected_statuses=(200,),
-        )
-        return {"resource": resource_label, "roles": list(roles), "conditional": True}
-    except RuntimeError as exc:
-        msg = str(exc).lower()
-        if "400" in msg and ("condition" in msg or "invalid_argument" in msg):
-            LOGGER.warning(
-                "Resource %s rejected IAM condition (%s); retrying unconditional v3 binding.",
-                resource_label,
-                exc,
-            )
-            cleaned_bindings = list(policy.get("bindings") or [])
-            for role in roles:
-                matched = next(
-                    (b for b in cleaned_bindings if b.get("role") == role and not b.get("condition")),
-                    None,
-                )
-                if matched is not None:
-                    members = list(matched.get("members") or [])
-                    if member not in members:
-                        members.append(member)
-                        matched["members"] = sorted(members)
-                else:
-                    cleaned_bindings.append({"role": role, "members": [member]})
-            fallback_policy = dict(policy)
-            fallback_policy["version"] = 3
-            fallback_policy["bindings"] = cleaned_bindings
-            _request_json(
-                session,
-                "POST",
-                set_url,
-                json={"policy": fallback_policy},
-                expected_statuses=(200,),
-            )
-            return {
-                "resource": resource_label,
-                "roles": list(roles),
-                "conditional": False,
-                "note": "API rejected condition; fell back to unconditional v3 binding",
-            }
-        raise
+    _request_json(
+        session,
+        "POST",
+        set_url,
+        json={"policy": candidate},
+        expected_statuses=(200,),
+    )
+    return {"resource": resource_label, "roles": list(roles), "conditional": True}
 
 
 def _access_entry_member(entry: dict[str, Any]) -> str | None:
@@ -399,20 +361,6 @@ def _patch_dataset_acl(
         if optional and ("400" in msg or "403" in msg or "linked" in msg):
             LOGGER.info("Skipping optional dataset ACL patch on %s: %s", dataset_id, exc)
             return "skipped_immutable"
-        if "400" in msg and "condition" in msg:
-            LOGGER.warning("Dataset %s rejected conditional ACL; retrying unconditional entry.", dataset_id)
-            no_cond_list = [
-                entry
-                for entry in (ds_obj.get("access") or [])
-                if not (
-                    _access_entry_member(entry) == member
-                    and _normalize_dataset_role(entry.get("role")) == canon_role
-                )
-            ]
-            no_cond_list.append(_build_dataset_access_entry(role, member, None))
-            patch_body["access"] = no_cond_list
-            _request_json(session, "PATCH", ds_url, json=patch_body, expected_statuses=(200,))
-            return "granted_unconditional"
         raise
 
 
@@ -421,6 +369,8 @@ def _remove_member_from_dataset_acl(
     cfg: SandboxConfig,
     dataset_id: str,
     member: str,
+    *,
+    optional: bool = False,
 ) -> bool:
     ds_url = (
         f"{_BQ_BASE}/projects/{cfg.project_id}/datasets/{urllib.parse.quote(dataset_id, safe='')}"
@@ -443,7 +393,8 @@ def _remove_member_from_dataset_acl(
         _request_json(session, "PATCH", ds_url, json={"access": filtered}, expected_statuses=(200,))
         return True
     except RuntimeError as exc:
-        if "linked" in str(exc).lower() or "400" in str(exc):
+        msg = str(exc).lower()
+        if optional and ("linked" in msg or "400" in msg or "403" in msg):
             return False
         raise
 
@@ -513,8 +464,14 @@ def _update_row_access_policy(
         )
         action = "updated"
     else:
-        ddl = f"DROP ROW ACCESS POLICY IF EXISTS {policy_id} ON {table_ref}"
-        action = "dropped"
+        # Keep the row access policy active with zero grantees (fail-closed) rather than
+        # dropping it, so table reads remain blocked even if all policies lose grantees.
+        ddl = (
+            f"CREATE OR REPLACE ROW ACCESS POLICY {policy_id} "
+            f"ON {table_ref} "
+            "FILTER USING (FALSE)"
+        )
+        action = "locked_empty"
 
     bq_client.query(ddl, job_config=bigquery.QueryJobConfig(use_query_cache=False)).result()
     return action
@@ -636,7 +593,7 @@ def grant_tester(
         )
         return pol
 
-    proj_result = _set_iam_with_version3_fallback(
+    proj_result = _set_iam_conditional_v3(
         session,
         proj_set_url,
         _get_proj_policy,
@@ -695,7 +652,7 @@ def grant_tester(
         )
         return pol
 
-    conn_result = _set_iam_with_version3_fallback(
+    conn_result = _set_iam_conditional_v3(
         session,
         f"{_BQ_CONN_BASE}/{conn_res}:setIamPolicy",
         _get_conn_policy,
@@ -718,7 +675,7 @@ def grant_tester(
         )
         return pol
 
-    sa_result = _set_iam_with_version3_fallback(
+    sa_result = _set_iam_conditional_v3(
         session,
         f"{_IAM_BASE}/{sa_res}:setIamPolicy",
         _get_sa_policy,
@@ -801,7 +758,15 @@ def revoke_tester(
         )
     )
     dataset_removed = [
-        ds for ds in datasets_to_clean if _remove_member_from_dataset_acl(session, cfg, ds, norm_member)
+        ds
+        for ds in datasets_to_clean
+        if _remove_member_from_dataset_acl(
+            session,
+            cfg,
+            ds,
+            norm_member,
+            optional=(bool(cfg.consumer_linked_dataset) and ds == cfg.consumer_linked_dataset),
+        )
     ]
 
     conn_res = f"projects/{cfg.project_id}/locations/{cfg.region}/connections/{cfg.spark_connection}"

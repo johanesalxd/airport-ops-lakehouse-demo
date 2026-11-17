@@ -66,27 +66,15 @@ _UNIT_MULTIPLIERS_PER_TIB: dict[str, tuple[float, str]] = {
 
 _OVERRIDE_DENIAL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bDENY_OVERRIDE_TO_NONE\b", re.IGNORECASE),
-    re.compile(r"\bDENY_ANY_OVERRIDE\b", re.IGNORECASE),
     re.compile(r"reservation_override_mode", re.IGNORECASE),
     re.compile(
-        r"reservation\s+override\b.*\b(?:denied|disallowed|disabled|prohibited|forbidden|not\s+allowed|not\s+permitted|blocked)\b",
-        re.IGNORECASE | re.DOTALL,
-    ),
-    re.compile(
-        r"\b(?:cannot|can't|may\s+not|unable\s+to|not\s+allowed\s+to|prohibited\s+from|denied)\b.*\boverride\b.*\breservation\b",
-        re.IGNORECASE | re.DOTALL,
-    ),
-    re.compile(
-        r"\boverride\b.*\breservation\b.*\b(?:none|denied|disallowed|not\s+allowed|prohibited|forbidden|blocked)\b",
+        r"reservation\s+override(?:\s+to\s+'?none'?)?(?:\s+is)?\s+"
+        r"(?:denied|disallowed|disabled|prohibited|forbidden|not\s+allowed|not\s+permitted|blocked)\b",
         re.IGNORECASE | re.DOTALL,
     ),
     re.compile(
         r"query\s+is\s+not\s+allowed\s+to\s+override\s+(?:the\s+)?reservation",
         re.IGNORECASE,
-    ),
-    re.compile(
-        r"setting\s+@@reservation\b.*\b(?:not\s+allowed|denied|disallowed|disabled|prohibited)\b",
-        re.IGNORECASE | re.DOTALL,
     ),
 )
 
@@ -570,13 +558,30 @@ def _ensure_colab_runtime_template(
         None,
     )
     if existing is not None:
+        net_spec = existing.get("networkSpec") or {}
+        euc_cfg = existing.get("eucConfig") or {}
+        idle_cfg = existing.get("idleShutdownConfig") or {}
+        # Vertex AI proto3 JSON may omit boolean fields whose value is default False.
+        enable_internet = net_spec.get("enableInternetAccess")
+        euc_disabled = euc_cfg.get("eucDisabled")
+        idle_timeout = str(idle_cfg.get("idleTimeout") or "").strip()
+        if (
+            enable_internet not in (None, False)
+            or euc_disabled not in (None, False)
+            or not idle_timeout
+        ):
+            raise RuntimeError(
+                f"Existing Colab runtime template {cfg.colab_template_display_name!r} "
+                f"violates sandbox guardrails (enableInternetAccess={enable_internet!r}, "
+                f"eucDisabled={euc_disabled!r}, idleTimeout={idle_timeout!r})."
+            )
         return {
             "name": existing.get("name", ""),
             "display_name": cfg.colab_template_display_name,
             "state": "unchanged",
-            "enable_internet_access": (existing.get("networkSpec") or {}).get("enableInternetAccess"),
-            "idle_timeout": (existing.get("idleShutdownConfig") or {}).get("idleTimeout"),
-            "euc_disabled": (existing.get("eucConfig") or {}).get("eucDisabled"),
+            "enable_internet_access": False,
+            "idle_timeout": idle_timeout,
+            "euc_disabled": False,
         }
 
     create_url = (

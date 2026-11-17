@@ -35,13 +35,14 @@ _PUBSUB_BASE = "https://pubsub.googleapis.com/v1"
 _GCS_BASE = "https://storage.googleapis.com/storage/v1"
 _IAM_BASE = "https://iam.googleapis.com/v1"
 _COMPUTE_BASE = "https://compute.googleapis.com/compute/v1"
+_SQLADMIN_BASE = "https://sqladmin.googleapis.com/sql/v1beta4"
 
 _SANDBOX_PUBSUB_TOPICS: tuple[str, ...] = (
-    "baggage-scan-event",
     "baggage-events",
     "baggage-events-dlq",
 )
 _SANDBOX_PUBSUB_SUBSCRIPTIONS: tuple[str, ...] = ("baggage-events-bq-sub",)
+_SANDBOX_PUBSUB_SCHEMAS: tuple[str, ...] = ("baggage-scan-event",)
 _CLS_POLICY_NAMES: tuple[str, ...] = (
     "staff_ssn_masking_policy",
     "staff_email_masking_policy",
@@ -259,9 +260,14 @@ def _is_sandbox_dataplex_scan(scan_obj: dict[str, Any], cfg: SandboxConfig) -> b
 
 def _discover_sandbox_buckets(session: Any, cfg: SandboxConfig, project_number: str) -> list[str]:
     targets = {b for b in (cfg.raw_bucket, cfg.iceberg_bucket) if b}
+    prefixes: tuple[str, ...] = ()
     if project_number:
         targets.add(f"dataproc-staging-{project_number}-{cfg.region}")
         targets.add(f"dataproc-temp-{project_number}-{cfg.region}")
+        prefixes = (
+            f"dataproc-staging-{cfg.region}-{project_number}-",
+            f"dataproc-temp-{cfg.region}-{project_number}-",
+        )
 
     _, buckets = _paginate(
         session,
@@ -272,7 +278,11 @@ def _discover_sandbox_buckets(session: Any, cfg: SandboxConfig, project_number: 
     found: set[str] = set()
     for name, b_obj in existing_by_name.items():
         labels = b_obj.get("labels") or {}
-        if name in targets or labels.get(cfg.guard_label_key) == cfg.guard_label_value:
+        if (
+            name in targets
+            or name.startswith(prefixes)
+            or labels.get(cfg.guard_label_key) == cfg.guard_label_value
+        ):
             found.add(name)
     return sorted(found)
 
@@ -375,13 +385,15 @@ def teardown_sandbox(
             LOGGER.error("Teardown step %s failed: %s", step_name, exc)
             errors.append(f"{step_name}: {exc}")
 
-    # Step 1: Cloud Composer 2 environment
+    # Step 1: Cloud Composer 2/3 environment (must carry sandbox guard label)
     def _step_composer() -> list[str]:
         if not cfg.composer_env:
             return []
         url = f"{_COMPOSER_BASE}/projects/{cfg.project_id}/locations/{cfg.region}/environments/{cfg.composer_env}"
         st, env_obj = _request_json(session, "GET", url, expected_statuses=(200, 404), allow_disabled_api=True)
         if st != 200 or env_obj.get("_api_disabled"):
+            return []
+        if (env_obj.get("labels") or {}).get(cfg.guard_label_key) != cfg.guard_label_value:
             return []
         if dry_run:
             return [url]
@@ -428,7 +440,7 @@ def teardown_sandbox(
                     removed.append(tpl_name)
         return removed
 
-    # Step 3: Dataproc Serverless interactive sessions
+    # Step 3: Dataproc Serverless interactive sessions & sandbox-labeled Dataproc GCE clusters
     def _step_dataproc_sessions() -> list[str]:
         dp_base = f"https://{cfg.region}-dataproc.googleapis.com/v1"
         parent = f"projects/{cfg.project_id}/locations/{cfg.region}"
@@ -444,6 +456,22 @@ def teardown_sandbox(
                 _, op = _request_json(session, "DELETE", f"{dp_base}/{s_name}", expected_statuses=(200, 202, 404))
                 _poll_lro(session, op, dp_base, sleep_fn=sleep_fn)
                 removed.append(s_name)
+
+        reg_parent = f"projects/{cfg.project_id}/regions/{cfg.region}"
+        _, clusters = _paginate(session, f"{dp_base}/{reg_parent}/clusters", "clusters")
+        for cl_obj in clusters:
+            if (cl_obj.get("labels") or {}).get(cfg.guard_label_key) != cfg.guard_label_value:
+                continue
+            cl_name = str(cl_obj.get("clusterName", ""))
+            if not cl_name:
+                continue
+            cl_res = f"{reg_parent}/clusters/{urllib.parse.quote(cl_name, safe='')}"
+            if dry_run:
+                removed.append(f"dataproc_cluster:{cl_name}")
+            else:
+                _, op = _request_json(session, "DELETE", f"{dp_base}/{cl_res}", expected_statuses=(200, 202, 404))
+                _poll_lro(session, op, dp_base, sleep_fn=sleep_fn)
+                removed.append(f"dataproc_cluster:{cl_name}")
         return removed
 
     # Step 4: Dataform workspaces inside repo, then repository cfg.dataform_repo_id
@@ -541,10 +569,13 @@ def teardown_sandbox(
         removed: list[str] = []
         consumer_proj = cfg.consumer_project or cfg.project_id
         if cfg.consumer_linked_dataset:
-            linked_url = f"{_BQ_BASE}/projects/{consumer_proj}/datasets/{urllib.parse.quote(cfg.consumer_linked_dataset, safe='')}?deleteContents=true"
             get_linked = f"{_BQ_BASE}/projects/{consumer_proj}/datasets/{urllib.parse.quote(cfg.consumer_linked_dataset, safe='')}"
-            st, _ = _request_json(session, "GET", get_linked, expected_statuses=(200, 404))
-            if st == 200:
+            linked_url = f"{get_linked}?deleteContents=true"
+            st, linked_ds_obj = _request_json(session, "GET", get_linked, expected_statuses=(200, 404))
+            linked_src = linked_ds_obj.get("linkedDatasetSource") or {}
+            src_proj = (linked_src.get("sourceDataset") or {}).get("projectId")
+            safe_cross_proj_linked = bool(linked_src) and (src_proj is None or src_proj == cfg.project_id)
+            if st == 200 and (consumer_proj == cfg.project_id or safe_cross_proj_linked):
                 if dry_run:
                     removed.append(f"dataset:{consumer_proj}.{cfg.consumer_linked_dataset}")
                 else:
@@ -670,6 +701,17 @@ def teardown_sandbox(
                 else:
                     _request_json(session, "DELETE", f"{_PUBSUB_BASE}/{t_name}", expected_statuses=(200, 204, 404))
                     removed.append(t_name)
+
+        for schema_id in _SANDBOX_PUBSUB_SCHEMAS:
+            schema_name = f"{parent}/schemas/{schema_id}"
+            schema_url = f"{_PUBSUB_BASE}/{schema_name}"
+            st_sc, sc_obj = _request_json(session, "GET", schema_url, expected_statuses=(200, 404), allow_disabled_api=True)
+            if st_sc == 200 and not sc_obj.get("_api_disabled"):
+                if dry_run:
+                    removed.append(schema_name)
+                else:
+                    _request_json(session, "DELETE", schema_url, expected_statuses=(200, 204, 404))
+                    removed.append(schema_name)
         return removed
 
     # Step 12: GCS Buckets (disable soft-delete + delete all versions + delete bucket)
@@ -851,20 +893,30 @@ def _verify_zero_cost(
         remaining.append(f"reservation:{cfg.reservation_id}")
     checks["reservation_absent"] = st_res != 200
 
-    # Composer must be gone (treat disabled API as absent)
+    # Composer sandbox env must be gone (treat disabled API or non-sandbox env as absent)
     if cfg.composer_env:
         comp_url = f"{_COMPOSER_BASE}/projects/{cfg.project_id}/locations/{cfg.region}/environments/{cfg.composer_env}"
         st_comp, comp_obj = _request_json(session, "GET", comp_url, expected_statuses=(200, 404), allow_disabled_api=True)
-        if st_comp == 200 and not comp_obj.get("_api_disabled"):
+        has_sandbox_comp = (
+            st_comp == 200
+            and not comp_obj.get("_api_disabled")
+            and (comp_obj.get("labels") or {}).get(cfg.guard_label_key) == cfg.guard_label_value
+        )
+        if has_sandbox_comp:
             remaining.append(f"composer:{cfg.composer_env}")
-        checks["composer_absent"] = st_comp != 200 or bool(comp_obj.get("_api_disabled"))
+        checks["composer_absent"] = not has_sandbox_comp
 
     # Colab runtimes + templates must be gone
     ai_base = f"https://{cfg.region}-aiplatform.googleapis.com/v1"
     parent = f"projects/{cfg.project_id}/locations/{cfg.region}"
     _, rts = _paginate(session, f"{ai_base}/{parent}/notebookRuntimes", "notebookRuntimes")
     for rt in rts:
-        if (rt.get("labels") or {}).get(cfg.guard_label_key) == cfg.guard_label_value:
+        labels = rt.get("labels") or {}
+        tpl_ref = str((rt.get("notebookRuntimeTemplateRef") or {}).get("notebookRuntimeTemplate", ""))
+        if (
+            labels.get(cfg.guard_label_key) == cfg.guard_label_value
+            or tpl_ref.endswith(f"/{cfg.colab_template_display_name}")
+        ):
             remaining.append(f"colab_runtime:{rt.get('name')}")
     _, tpls = _paginate(session, f"{ai_base}/{parent}/notebookRuntimeTemplates", "notebookRuntimeTemplates")
     for tpl in tpls:
@@ -874,12 +926,17 @@ def _verify_zero_cost(
         ):
             remaining.append(f"colab_template:{tpl.get('name')}")
 
-    # Dataproc sessions must be gone
+    # Dataproc sessions & sandbox-labeled Dataproc GCE clusters must be gone
     dp_base = f"https://{cfg.region}-dataproc.googleapis.com/v1"
     _, dp_sessions = _paginate(session, f"{dp_base}/{parent}/sessions", "sessions")
     for s_obj in dp_sessions:
         if _is_sandbox_dataproc_session(s_obj, cfg):
             remaining.append(f"dataproc_session:{s_obj.get('name')}")
+    reg_parent = f"projects/{cfg.project_id}/regions/{cfg.region}"
+    _, dp_clusters = _paginate(session, f"{dp_base}/{reg_parent}/clusters", "clusters")
+    for cl_obj in dp_clusters:
+        if (cl_obj.get("labels") or {}).get(cfg.guard_label_key) == cfg.guard_label_value:
+            remaining.append(f"dataproc_cluster:{cl_obj.get('clusterName')}")
 
     # Datasets must be gone
     for ds in list(cfg.all_datasets) + ([cfg.consumer_linked_dataset] if cfg.consumer_linked_dataset else []):
@@ -925,6 +982,16 @@ def _verify_zero_cost(
         short = str(sub.get("name", "")).rsplit("/", 1)[-1]
         if short in _SANDBOX_PUBSUB_SUBSCRIPTIONS or (sub.get("labels") or {}).get(cfg.guard_label_key) == cfg.guard_label_value:
             remaining.append(f"pubsub_subscription:{short}")
+    for schema_id in _SANDBOX_PUBSUB_SCHEMAS:
+        st_sc, sc_obj = _request_json(
+            session,
+            "GET",
+            f"{_PUBSUB_BASE}/projects/{cfg.project_id}/schemas/{schema_id}",
+            expected_statuses=(200, 404),
+            allow_disabled_api=True,
+        )
+        if st_sc == 200 and not sc_obj.get("_api_disabled"):
+            remaining.append(f"pubsub_schema:{schema_id}")
 
     # SAs must be gone
     for sa_email in (cfg.dataform_sa_email, cfg.spark_runner_sa_email):
@@ -937,8 +1004,55 @@ def _verify_zero_cost(
         if st_sa == 200:
             remaining.append(f"serviceAccount:{sa_email}")
 
-    # Sandbox VPC & subnet must be gone when sandbox-created
+    # Billable Compute GCE instances (sandbox-labeled or attached to sandbox-vpc) must be gone
+    gce_page_token = ""
+    while True:
+        agg_url = f"{_COMPUTE_BASE}/projects/{cfg.project_id}/aggregated/instances"
+        if gce_page_token:
+            agg_url += f"?pageToken={urllib.parse.quote(gce_page_token, safe='')}"
+        st_gce, gce_data = _request_json(session, "GET", agg_url, expected_statuses=(200, 404), allow_disabled_api=True)
+        if st_gce != 200 or gce_data.get("_api_disabled"):
+            break
+        for zone_data in (gce_data.get("items") or {}).values():
+            if not isinstance(zone_data, dict):
+                continue
+            for inst in zone_data.get("instances") or []:
+                inst_labels = inst.get("labels") or {}
+                on_sandbox_net = (
+                    not cfg.custom_network_provided
+                    and cfg.network == "sandbox-vpc"
+                    and any(
+                        str(ni.get("network", "")).endswith(f"/networks/{cfg.network}")
+                        or str(ni.get("subnetwork", "")).endswith(f"/subnetworks/{cfg.subnet}")
+                        for ni in (inst.get("networkInterfaces") or [])
+                    )
+                )
+                if inst_labels.get(cfg.guard_label_key) == cfg.guard_label_value or on_sandbox_net:
+                    remaining.append(f"gce_instance:{inst.get('name')}")
+        gce_page_token = str(gce_data.get("nextPageToken") or "")
+        if not gce_page_token:
+            break
+
+    # Sandbox-labeled Cloud SQL instances must be gone
+    _, sql_instances = _paginate(session, f"{_SQLADMIN_BASE}/projects/{cfg.project_id}/instances", "items")
+    for sql_inst in sql_instances:
+        user_labels = (sql_inst.get("settings") or {}).get("userLabels") or {}
+        if user_labels.get(cfg.guard_label_key) == cfg.guard_label_value:
+            remaining.append(f"cloud_sql:{sql_inst.get('name')}")
+
+    # Sandbox VPC, subnet, routers & NATs must be gone when sandbox-created
     if not cfg.custom_network_provided and cfg.network == "sandbox-vpc":
+        _, routers = _paginate(
+            session,
+            f"{_COMPUTE_BASE}/projects/{cfg.project_id}/regions/{cfg.region}/routers",
+            "items",
+        )
+        for r_obj in routers:
+            if str(r_obj.get("network", "")).endswith(f"/networks/{cfg.network}"):
+                r_name = str(r_obj.get("name", ""))
+                remaining.append(f"router:{r_name}")
+                for nat in r_obj.get("nats") or []:
+                    remaining.append(f"nat:{r_name}/{nat.get('name')}")
         st_sub, sub_obj = _request_json(
             session,
             "GET",

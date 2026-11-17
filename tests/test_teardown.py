@@ -359,3 +359,214 @@ def test_verify_sandbox_live_checks() -> None:
     bad_res = verify_sandbox(cfg, zero_cost=False, http_session=_LiveHTTP(), bq_client=_FakeBQClient(_bad_dq))
     assert bad_res["ok"] is False
     assert "dq_no_missing_load_scan_28_failures" in bad_res["remaining"]
+
+
+def test_teardown_and_zero_cost_verify_handle_composer_schema_dataproc_gce_sql_and_cross_project_link() -> None:
+    cfg = SandboxConfig(
+        project_id="sandbox-test-proj",
+        project_number="987654321",
+        region="us-central1",
+        consumer_project="consumer-test-proj",
+        consumer_linked_dataset="bu_consumer_ops",
+    )
+    deleted_urls: list[str] = []
+
+    class _CrossProjGuardHTTP:
+        def request(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+            if url.endswith("/v3/projects/sandbox-test-proj"):
+                return _FakeResponse(200, {"name": "projects/987654321", "labels": {"sandbox": "airport-ops"}})
+            if "composer.googleapis.com" in url and url.endswith("/environments/dev-airflow"):
+                if method == "GET":
+                    return _FakeResponse(200, {"name": "projects/sandbox-test-proj/locations/us-central1/environments/dev-airflow", "labels": {"sandbox": "airport-ops"}})
+                if method == "DELETE":
+                    deleted_urls.append(url)
+                    return _FakeResponse(200, {"name": "op-comp", "done": True})
+            if "/schemas/baggage-scan-event" in url:
+                if method == "GET":
+                    return _FakeResponse(200, {"name": "projects/sandbox-test-proj/schemas/baggage-scan-event"})
+                if method == "DELETE":
+                    deleted_urls.append(url)
+                    return _FakeResponse(204)
+            if "/regions/us-central1/clusters" in url and method == "GET":
+                return _FakeResponse(
+                    200,
+                    {
+                        "clusters": [
+                            {"clusterName": "sandbox-cluster", "labels": {"sandbox": "airport-ops"}},
+                            {"clusterName": "unrelated-cluster", "labels": {"env": "prod"}},
+                        ]
+                    },
+                )
+            if "/clusters/sandbox-cluster" in url and method == "DELETE":
+                deleted_urls.append(url)
+                return _FakeResponse(200, {"name": "op-dp", "done": True})
+            if "/clusters/unrelated-cluster" in url and method == "DELETE":
+                raise AssertionError("Must never delete non-sandbox Dataproc cluster!")
+            if url.endswith("/projects/consumer-test-proj/datasets/bu_consumer_ops"):
+                # Normal unlinked dataset in separate consumer project MUST NOT be deleted!
+                return _FakeResponse(200, {"id": "bu_consumer_ops"})
+            if "/projects/consumer-test-proj/datasets/bu_consumer_ops?deleteContents=true" in url and method == "DELETE":
+                raise AssertionError("Must not delete unrelated non-linked dataset in separate consumer project!")
+            if ":getIamPolicy" in url:
+                return _FakeResponse(200, {"version": 3, "bindings": []})
+            return _FakeResponse(404)
+
+    td = teardown_sandbox(
+        cfg,
+        confirm_project="sandbox-test-proj",
+        http_session=_CrossProjGuardHTTP(),
+        bq_client=_FakeBQClient(),
+        sleep_fn=lambda _: None,
+    )
+    assert any("environments/dev-airflow" in u for u in deleted_urls)
+    assert any("schemas/baggage-scan-event" in u for u in deleted_urls)
+    assert any("clusters/sandbox-cluster" in u for u in deleted_urls)
+    assert "dataset:consumer-test-proj.bu_consumer_ops" not in td["deleted"]
+
+    # Also verify cross-project linkedDatasetSource owned by sandbox project IS deleted
+    deleted_linked: list[str] = []
+
+    class _LinkedCrossProjHTTP(_CrossProjGuardHTTP):
+        def request(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+            if url.endswith("/projects/consumer-test-proj/datasets/bu_consumer_ops"):
+                return _FakeResponse(
+                    200,
+                    {"linkedDatasetSource": {"sourceDataset": {"projectId": "sandbox-test-proj", "datasetId": "airport_share"}}},
+                )
+            if url.endswith("/projects/consumer-test-proj/datasets/bu_consumer_ops?deleteContents=true") and method == "DELETE":
+                deleted_linked.append(url)
+                return _FakeResponse(204)
+            return super().request(method, url, **kwargs)
+
+    td2 = teardown_sandbox(
+        cfg,
+        confirm_project="sandbox-test-proj",
+        http_session=_LinkedCrossProjHTTP(),
+        bq_client=_FakeBQClient(),
+        sleep_fn=lambda _: None,
+    )
+    assert len(deleted_linked) == 1
+    assert "dataset:consumer-test-proj.bu_consumer_ops" in td2["deleted"]
+
+    # Verify zero-cost scanner catches unlabeled Colab template ref, Composer, schema, Dataproc cluster, GCE, Cloud SQL, Router/NAT
+    class _DirtyZeroCostHTTP:
+        def request(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+            if url.endswith("/v3/projects/sandbox-test-proj"):
+                return _FakeResponse(200, {"name": "projects/987654321", "labels": {"sandbox": "airport-ops"}})
+            if url.endswith("/environments/dev-airflow"):
+                return _FakeResponse(200, {"labels": {"sandbox": "airport-ops"}})
+            if url.endswith("/notebookRuntimes"):
+                return _FakeResponse(
+                    200,
+                    {
+                        "notebookRuntimes": [
+                            {
+                                "name": "projects/sandbox-test-proj/locations/us-central1/notebookRuntimes/rt-unlabeled",
+                                "notebookRuntimeTemplateRef": {
+                                    "notebookRuntimeTemplate": "projects/sandbox-test-proj/locations/us-central1/notebookRuntimeTemplates/airport-ops-sandbox-runtime"
+                                },
+                            }
+                        ]
+                    },
+                )
+            if url.endswith("/clusters"):
+                return _FakeResponse(200, {"clusters": [{"clusterName": "dp-1", "labels": {"sandbox": "airport-ops"}}]})
+            if url.endswith("/schemas/baggage-scan-event"):
+                return _FakeResponse(200, {"name": "baggage-scan-event"})
+            if url.endswith("/aggregated/instances"):
+                return _FakeResponse(
+                    200,
+                    {
+                        "items": {
+                            "zones/us-central1-a": {
+                                "instances": [
+                                    {
+                                        "name": "gce-rogue",
+                                        "networkInterfaces": [{"network": "projects/sandbox-test-proj/global/networks/sandbox-vpc"}],
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                )
+            if "/sql/v1beta4/projects/" in url and url.endswith("/instances"):
+                return _FakeResponse(
+                    200,
+                    {"items": [{"name": "sql-rogue", "settings": {"userLabels": {"sandbox": "airport-ops"}}}]},
+                )
+            if url.endswith("/routers"):
+                return _FakeResponse(
+                    200,
+                    {
+                        "items": [
+                            {
+                                "name": "sandbox-router",
+                                "network": "projects/sandbox-test-proj/global/networks/sandbox-vpc",
+                                "nats": [{"name": "sandbox-nat"}],
+                            }
+                        ]
+                    },
+                )
+            return _FakeResponse(404)
+
+    dirty = verify_sandbox(cfg, zero_cost=True, http_session=_DirtyZeroCostHTTP(), bq_client=_FakeBQClient())
+    assert dirty["ok"] is False
+    assert dirty["checks"]["composer_absent"] is False
+    rem_str = "\n".join(dirty["remaining"])
+    assert "composer:dev-airflow" in rem_str
+    assert "colab_runtime:" in rem_str
+    assert "dataproc_cluster:dp-1" in rem_str
+    assert "pubsub_schema:baggage-scan-event" in rem_str
+    assert "gce_instance:gce-rogue" in rem_str
+    assert "cloud_sql:sql-rogue" in rem_str
+    assert "router:sandbox-router" in rem_str
+    assert "nat:sandbox-router/sandbox-nat" in rem_str
+
+
+def test_dataproc_regional_bucket_prefix_discovery_and_cleanup() -> None:
+    cfg = _make_cfg()
+    deleted_buckets: list[str] = []
+
+    class _BucketHTTP:
+        def request(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+            if url.endswith("/v3/projects/sandbox-test-proj"):
+                return _FakeResponse(200, {"name": "projects/987654321", "labels": {"sandbox": "airport-ops"}})
+            if "/storage/v1/b?project=" in url and method == "GET":
+                return _FakeResponse(
+                    200,
+                    {
+                        "items": [
+                            {"name": "dataproc-staging-us-central1-987654321-abcd1234"},
+                            {"name": "dataproc-temp-us-central1-987654321-efgh5678"},
+                            {"name": "dataproc-staging-europe-west1-987654321-other99"},
+                            {"name": "unrelated-customer-bucket"},
+                        ]
+                    },
+                )
+            if "/storage/v1/b/" in url and method == "GET" and url.endswith("/o?versions=true"):
+                return _FakeResponse(200, {"items": []})
+            if "/storage/v1/b/" in url and method == "GET":
+                return _FakeResponse(200, {})
+            if "/storage/v1/b/" in url and method == "PATCH":
+                return _FakeResponse(200, {})
+            if "/storage/v1/b/" in url and method == "DELETE":
+                bname = url.rsplit("/", 1)[-1]
+                assert "europe-west1" not in bname and "unrelated" not in bname
+                deleted_buckets.append(bname)
+                return _FakeResponse(204)
+            if ":getIamPolicy" in url:
+                return _FakeResponse(200, {"version": 3, "bindings": []})
+            return _FakeResponse(404)
+
+    td = teardown_sandbox(cfg, confirm_project="sandbox-test-proj", http_session=_BucketHTTP(), bq_client=_FakeBQClient(), sleep_fn=lambda _: None)
+    assert "dataproc-staging-us-central1-987654321-abcd1234" in deleted_buckets
+    assert "dataproc-temp-us-central1-987654321-efgh5678" in deleted_buckets
+    assert len(deleted_buckets) == 2
+    assert "gs://dataproc-staging-us-central1-987654321-abcd1234" in td["deleted"]
+    assert "gs://dataproc-temp-us-central1-987654321-efgh5678" in td["deleted"]
+
+    zero = verify_sandbox(cfg, zero_cost=True, http_session=_BucketHTTP(), bq_client=_FakeBQClient())
+    assert zero["ok"] is False
+    assert "bucket:gs://dataproc-staging-us-central1-987654321-abcd1234" in zero["remaining"]
+    assert "bucket:gs://dataproc-temp-us-central1-987654321-efgh5678" in zero["remaining"]
+    assert "bucket:gs://dataproc-staging-europe-west1-987654321-other99" not in zero["remaining"]

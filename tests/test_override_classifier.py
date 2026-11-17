@@ -298,3 +298,89 @@ def test_spark_connect_ttl_and_session_lifecycle() -> None:
         == "recycled_expiring"
     )
     assert recycle_client.deleted == 1
+
+
+@pytest.mark.parametrize(
+    "non_policy_err",
+    [
+        "400 Setting @@reservation='none' is not allowed inside a transaction",
+        "400 Cannot override reservation option during dry run",
+        "400 Access Denied: DENY_ANY_OVERRIDE",
+    ],
+)
+def test_classify_override_rejects_non_policy_false_positives(non_policy_err: str) -> None:
+    assert classify_override_result(non_policy_err, None) == "ERROR"
+
+
+@pytest.mark.parametrize(
+    "bad_template",
+    [
+        {
+            "name": "tpl-bad-net",
+            "displayName": "airport-ops-sandbox-runtime",
+            "networkSpec": {"enableInternetAccess": True},
+            "idleShutdownConfig": {"idleTimeout": "3600s"},
+            "eucConfig": {"eucDisabled": False},
+        },
+        {
+            "name": "tpl-bad-euc",
+            "displayName": "airport-ops-sandbox-runtime",
+            "networkSpec": {"enableInternetAccess": False},
+            "idleShutdownConfig": {"idleTimeout": "3600s"},
+            "eucConfig": {"eucDisabled": True},
+        },
+        {
+            "name": "tpl-bad-idle",
+            "displayName": "airport-ops-sandbox-runtime",
+            "networkSpec": {"enableInternetAccess": False},
+            "idleShutdownConfig": {},
+            "eucConfig": {"eucDisabled": False},
+        },
+    ],
+)
+def test_setup_governance_rejects_unsafe_existing_colab_template(bad_template: dict[str, Any]) -> None:
+    cfg = _make_cfg()
+
+    class _BadTplHTTP:
+        def request(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+            if method == "GET" and url.endswith("/reservations/sandbox-elt-cap"):
+                return _FakeResponse(200, {"name": "res"})
+            if method == "GET" and url.endswith("/assignments"):
+                return _FakeResponse(200, {"assignments": [{"jobType": "QUERY", "assignee": f"projects/{cfg.project_id}"}]})
+            if method == "GET" and "consumerQuotaMetrics" in url:
+                return _FakeResponse(
+                    200,
+                    {
+                        "metrics": [
+                            {
+                                "metric": "bigquery.googleapis.com/quota/query/usage",
+                                "unit": "MiBy",
+                                "consumerQuotaLimits": [
+                                    {"name": "lim-1", "unit": "1/d/{project}", "quotaBuckets": [{"defaultLimit": "1"}]}
+                                ],
+                            }
+                        ]
+                    },
+                )
+            if method == "GET" and url.endswith("/consumerOverrides"):
+                return _FakeResponse(200, {"overrides": [{"name": "ov-1"}]})
+            if method == "PATCH":
+                return _FakeResponse(200, {"done": True})
+            if method == "GET" and url.endswith("/notebookRuntimeTemplates"):
+                return _FakeResponse(200, {"notebookRuntimeTemplates": [bad_template]})
+            raise AssertionError(f"Unexpected HTTP call: {method} {url}")
+
+    def _bq_handler(sql: str, _cfg: Any) -> _FakeJob:
+        if "SELECT 1 AS reservation_canary" in sql:
+            return _FakeJob(reservation_id=f"projects/{cfg.project_id}/locations/{cfg.region}/reservations/{cfg.reservation_id}")
+        if "EFFECTIVE_PROJECT_OPTIONS" in sql:
+            return _FakeJob(rows=[{"option_value": "DENY_OVERRIDE_TO_NONE"}])
+        return _FakeJob()
+
+    with pytest.raises(RuntimeError, match="violates sandbox guardrails"):
+        setup_governance_guardrails(
+            cfg,
+            http_session=_BadTplHTTP(),
+            bq_client=_FakeBQClient(_bq_handler),
+            sleep_fn=lambda _: None,
+        )

@@ -331,3 +331,111 @@ def test_regrant_deduplicates_legacy_reader_writer_dataset_aliases() -> None:
     assert gold_tester_entries[0]["role"] == "roles/bigquery.dataViewer"
     assert len(scratch_tester_entries) == 1
     assert scratch_tester_entries[0]["role"] == "roles/bigquery.dataEditor"
+
+
+def test_grant_tester_fails_closed_when_condition_rejected() -> None:
+    cfg = _make_cfg()
+    set_iam_calls = 0
+    ds_patch_calls: list[str] = []
+
+    class _RejectCondProjectHTTP:
+        def request(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+            nonlocal set_iam_calls
+            if "/roles/airportSandboxJobLister" in url:
+                return _FakeResponse(200, {"includedPermissions": ["bigquery.jobs.list"]})
+            if ":getIamPolicy" in url:
+                return _FakeResponse(200, {"version": 3, "bindings": []})
+            if ":setIamPolicy" in url:
+                set_iam_calls += 1
+                return _FakeResponse(400, text="INVALID_ARGUMENT: Condition rejected for role")
+            raise AssertionError(f"Unexpected call after IAM condition rejection: {method} {url}")
+
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        grant_tester(
+            cfg,
+            "tester@example.com",
+            http_session=_RejectCondProjectHTTP(),
+            bq_client=_FakeBQClient(),
+        )
+    assert set_iam_calls == 1
+
+    class _RejectCondDatasetHTTP:
+        def request(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+            if "/roles/airportSandboxJobLister" in url:
+                return _FakeResponse(200, {"includedPermissions": ["bigquery.jobs.list"]})
+            if ":getIamPolicy" in url:
+                return _FakeResponse(200, {"version": 3, "bindings": []})
+            if ":setIamPolicy" in url:
+                return _FakeResponse(200, kwargs["json"]["policy"])
+            if "/datasets/" in url and "/tables/" not in url:
+                ds_name = url.split("/datasets/")[1].split("?")[0]
+                if method == "GET":
+                    return _FakeResponse(200, {"access": []})
+                if method == "PATCH":
+                    ds_patch_calls.append(ds_name)
+                    return _FakeResponse(400, text="400 condition rejected on dataset ACL")
+            raise AssertionError(f"Unexpected HTTP call: {method} {url}")
+
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        grant_tester(
+            cfg,
+            "tester@example.com",
+            http_session=_RejectCondDatasetHTTP(),
+            bq_client=_FakeBQClient(),
+        )
+    assert ds_patch_calls == [cfg.ds_bronze]
+
+
+def test_revoke_last_rls_grantee_locks_fail_closed_and_non_linked_400_raises() -> None:
+    cfg = _make_cfg()
+
+    class _LastGranteeHTTP:
+        def request(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+            if ":getIamPolicy" in url and "/rowAccessPolicies/" not in url:
+                return _FakeResponse(200, {"version": 3, "bindings": []})
+            if "/datasets/" in url and "/tables/" not in url:
+                return _FakeResponse(404)
+            if url.endswith("/tables/staff_directory"):
+                return _FakeResponse(200, {})
+            if "/rowAccessPolicies/sales_department_access:getIamPolicy" in url:
+                return _FakeResponse(
+                    200,
+                    {"bindings": [{"role": "roles/bigquery.filteredDataViewer", "members": ["user:tester@example.com"]}]},
+                )
+            if "/rowAccessPolicies/admin_full_access:getIamPolicy" in url:
+                return _FakeResponse(404)
+            raise AssertionError(f"Unexpected: {method} {url}")
+
+    bq = _FakeBQClient()
+    res = revoke_tester(cfg, "tester@example.com", http_session=_LastGranteeHTTP(), bq_client=bq)
+    assert res["rls_cls"]["rls"]["sales_department_access"] == "locked_empty"
+    assert not any("DROP ROW ACCESS POLICY" in s for s in bq.sqls)
+    assert any(
+        "CREATE OR REPLACE ROW ACCESS POLICY sales_department_access" in s and "FILTER USING (FALSE)" in s
+        for s in bq.sqls
+    )
+
+    class _OwnedDataset400HTTP:
+        def request(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+            if ":getIamPolicy" in url and "/rowAccessPolicies/" not in url:
+                return _FakeResponse(200, {"version": 3, "bindings": []})
+            if "/datasets/airport_bronze" in url:
+                if method == "GET":
+                    return _FakeResponse(
+                        200,
+                        {
+                            "access": [
+                                {
+                                    "role": "roles/bigquery.dataViewer",
+                                    "userByEmail": "tester@example.com",
+                                    "condition": {"title": "airport_sandbox_tester_ttl", "expression": "true"},
+                                }
+                            ]
+                        },
+                    )
+                if method == "PATCH":
+                    return _FakeResponse(400, text="Bad Request on owned dataset")
+            return _FakeResponse(404)
+
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        revoke_tester(cfg, "tester@example.com", http_session=_OwnedDataset400HTTP(), bq_client=_FakeBQClient())
