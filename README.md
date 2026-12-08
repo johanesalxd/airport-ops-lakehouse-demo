@@ -93,3 +93,13 @@ uv run --extra dev ruff check airport_ops_demo demos tests
 # Verify zero confidential/personal identifiers across tracked files
 bash scripts/check_identifiers.sh
 ```
+
+---
+
+## CI/CD
+
+GitHub Actions (`.github/workflows/ci.yml`) runs on every pull request and push to `main`:
+
+- **Lint & Tests (`uv run ruff check .` + `uv run pytest`):** Validates Python modules, demos, sandbox guardrails, and offline Cloud Composer DAG integrity (`tests/test_dag_integrity.py`, verifying syntax, defaults, task uniqueness, and medallion Dataform stage order).
+- **Identifier Hygiene (`bash scripts/check_identifiers.sh`):** Ensures zero internal or private identifiers are committed.
+- **Transformation Gate (companion repo):** `airport-ops-lakehouse-dataform` runs SQLX graph compilation (`dataform compile`) and, when WIF variables are configured, mocked-input SQLX unit tests (`dataform test`) plus a BigQuery PR schema dry-run (`dataform run --dry-run`).

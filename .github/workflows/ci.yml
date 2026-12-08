@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-test-hygiene:
+    name: Lint, Tests & Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Lint with Ruff
+        run: uv run ruff check .
+
+      - name: Run pytest suite
+        run: uv run pytest
+
+      - name: Scan for internal or private identifiers
+        run: bash scripts/check_identifiers.sh
