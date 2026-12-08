@@ -5,6 +5,7 @@ scratch/
 !.env.example
 __pycache__/
 .venv/
+uv.lock
 .ruff_cache/
 .pytest_cache/
 .DS_Store
